@@ -257,7 +257,7 @@ test('ReviewService pipeline: one result, sequential requests, progress labels, 
     assert.equal(fake.maxInFlight, 1, 'Ollama never received parallel requests');
     assert.ok([...progress].some((p) => /^Analysing batch 2 of \d+$/.test(p)), [...progress].join(' | '));
     assert.equal(svc.getState().history.length, 1, 'one result, not one per batch');
-    assert.ok(fake.chatRequests.every((c) => c.options.num_ctx === 8192 && c.options.num_predict === b.responseReserve && c.model === 'qwen3:8b'));
+    assert.ok(fake.chatRequests.every((c) => c.options.num_ctx === b.window && c.options.num_predict === b.responseReserve && c.model === 'qwen3:8b'));
     const again = await svc.run(req());
     assert.equal(again.cached, true, 'complete results are cached');
     // Cancel during the second batch.

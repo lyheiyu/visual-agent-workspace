@@ -15,6 +15,7 @@ import {
   StreamingRunResult,
 } from '../adapters/AgentAdapter';
 import { EventRecorder } from '../recorder/EventRecorder';
+import { contextCapabilities } from '../agents/contextManagement';
 import { buildTaskSummary } from '../recorder/summary';
 import { AgentOperation, ProposedChangeContent, TaskStatus, TERMINAL_STATUSES } from '../types/events';
 import { Emitter } from '../util/emitter';
@@ -728,9 +729,11 @@ export class AgentController {
       },
       setSession: (session) => {
         this.recorder.setSession(ctx.taskId, session);
+        this.recorder.recordExecution(ctx.taskId, 'context.capabilities', contextCapabilities(session.provider));
         this.sessionEmitter.fire({ kind: 'session', taskId: ctx.taskId, session });
       },
       recordExecution: (kind, data) => this.recorder.recordExecution(ctx.taskId, kind, data),
+      reportTaskProgress: (progress) => this.recorder.setTaskProgress(ctx.taskId, progress),
       reportUsage: (usage) => { this.recorder.recordExecution(ctx.taskId, 'usage', usage); this.sessionEmitter.fire({ kind: 'usage', taskId: ctx.taskId, usage }); },
       setPreview: (p) => {
         if (this.stopRequested) return;
@@ -784,7 +787,7 @@ export class AgentController {
         {
           status: 'Completed',
           resultSummary:
-            `Task ${status.toLowerCase()}. ` +
+            (task.progress ? `Execution ${status.toLowerCase()}; task ${task.progress.state}. ` : `Task ${status.toLowerCase()}. `) +
             Object.entries(counts)
               .map(([s, n]) => `${n} ${s.toLowerCase()}`)
               .join(', ') +

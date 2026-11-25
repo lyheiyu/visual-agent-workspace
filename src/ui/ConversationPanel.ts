@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { attachmentMime, validateAttachments } from '../agents/attachments';
 import * as path from 'node:path';
+import { formatSessionExport } from '../export/sessionExport';
 import { randomBytes } from 'node:crypto';
 import { AgentController } from '../controller/AgentController';
 import { EventRecorder } from '../recorder/EventRecorder';
@@ -99,6 +100,7 @@ export class ConversationPanel implements vscode.Disposable {
     const operations = task ? this.recorder.getOperations(task.taskId) : [];
     void this.panel.webview.postMessage({ type: 'state', model: {
       strings: resolveStrings(this.controls.language()), taskId: this.taskId,
+      taskProgress: task?.progress ? { state: task.progress.state, pending: task.progress.requirements.filter(r => r.state !== 'completed').length } : undefined,
       tasks: tasks.map((t) => ({ taskId: t.taskId, title: t.description.slice(0, 100), project: t.workspaceRoot ?? t.launch?.workspaceRoot, model: t.launch?.model ?? t.adapterName, date: new Date(t.startedAt).toLocaleString(), status: t.taskId === snapshot.taskId && snapshot.awaitingInput ? 'ready' : t.status })),
       header: model.header, reviewerEnabled,
       hasLocalOperations: reviewerEnabled && operations.some((op) => op.command || op.associatedChangeId || op.associatedChangeIds?.length),
@@ -142,8 +144,12 @@ export class ConversationPanel implements vscode.Disposable {
         if (typeof m.taskId === 'string' && this.recorder.getTask(m.taskId) && !this.taskId) this.taskId = m.taskId;
         this.post();
       } else if (m.type === 'exportExecution' && this.taskId && m.taskId === this.taskId) {
-        const uri = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.file('execution-' + this.taskId + '.json'), filters: { JSON: ['json'] } });
-        if (uri) await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(JSON.stringify(this.recorder.executionExport(this.taskId), null, 2)));
+        const taskId = this.taskId;
+        const format = await vscode.window.showQuickPick([{ label: 'JSON', format: 'json' as const }, { label: 'Markdown', format: 'markdown' as const }], { title: 'Export Session / 导出会话' });
+        if (!format) return;
+        const extension = format.format === 'json' ? 'json' : 'md';
+        const uri = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.file(path.join(this.recorder.getTask(taskId)?.workspaceRoot ?? process.cwd(), 'execution-' + taskId + '.' + extension)), filters: { [format.label]: [extension] } });
+        if (uri) await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(formatSessionExport(this.recorder.executionExport(taskId), format.format)));
       } else if (m.type === 'select' && typeof m.taskId === 'string' && this.recorder.getTask(m.taskId)) {
         this.taskId = m.taskId;
         this.controls.selectTask(m.taskId);

@@ -163,10 +163,11 @@ test('local agent: read-only analysis — observed reads, answer recorded, sessi
   const body = fake.requests.find((r) => r.route.endsWith('/prompt_async'))!.body;
   assert.deepEqual(body.model, { providerID: 'ollama', modelID: 'qwen3:8b' });
   assert.ok(body.system.startsWith(localWorkflowPrompt('read-only', 'plan-files', root)));
-  assert.match(body.system, /Original task.*\nExplain divide\(\)/);
+  assert.equal((body.system + body.parts[0].text).split('Explain divide()').length - 1, 1, 'the initial task is sent once, not duplicated in the system prompt');
   assert.ok(body.system.includes(JSON.stringify(root)), 'actual selected workspace is supplied to the model');
   const prompts = fake.requests.filter((r) => r.route.endsWith('/prompt_async'));
-  assert.equal(prompts[1].body.system, body.system, 'follow-up retains workflow without an extra planning request');
+  assert.ok(prompts[1].body.system.startsWith(localWorkflowPrompt('read-only', 'plan-files', root)), 'follow-up retains the existing workflow');
+  assert.match(prompts[1].body.system, /Original task.*\nExplain divide\(\)/, 'follow-up retains original requirements');
   assert.equal(body.parts[0].text, 'Explain divide()');
   assert.equal(prompts[1].body.parts[0].text, 'Any edge cases?');
   assert.equal(recorder.getTask(taskId)!.status, 'Completed');

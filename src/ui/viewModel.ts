@@ -303,6 +303,8 @@ export function buildActivityViewModel(
   return {
     header: {
       ...headerStatus(task && snapshot.taskId !== selectedTaskId ? { ...snapshot, taskStatus: 'Idle', awaitingInput: false, awaitingApprovalFor: undefined, paused: false } : snapshot, task?.status, tr),
+      ...(!isLive && task?.status === 'Completed' && task.progress && task.progress.state !== 'completed'
+        ? { statusLabel: `Execution ended · task ${task.progress.state}`, statusKind: 'idle' as const } : {}),
       adapterName: task?.adapterName ?? snapshot.adapterName,
       simulated: task?.simulated ?? snapshot.simulated,
       taskDescription: task?.description,

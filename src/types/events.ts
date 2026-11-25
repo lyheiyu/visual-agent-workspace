@@ -109,7 +109,8 @@ export interface AgentOperation {
 }
 
 export interface TaskRecord {
-  executionEvents?: Array<{ timestamp: string; kind: string; data: unknown }>;
+  progress?: import('../agents/taskProgress').TaskProgress;
+  executionEvents?: Array<{ timestamp: string; kind: string; data: unknown; nativeSessionId?: string; provider?: string }>;
   droppedExecutionEvents?: number;
   taskId: string;
   description: string;
@@ -142,6 +143,7 @@ export interface NativeSession {
 }
 
 export interface ConversationTurn {
+  progress?: import('../agents/taskProgress').TaskProgress;
   number: number;
   startedAt: string;
   finishedAt?: string;

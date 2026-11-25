@@ -3,6 +3,7 @@ import { Emitter } from '../util/emitter';
 import { ChatMessage, ChatResult, OllamaClient, OllamaError, OllamaModel, thinkParam } from './OllamaClient';
 import { codeSpansPreserved, ResponseLanguage, ReviewKind, translatePrompt } from './prompts';
 import { formatReviewOutput, ReviewOutputContext } from './reviewOutput';
+import { contextWindow, requestBudget, budgetReviewMessages, messageTokens } from '../agents/contextManagement';
 
 export type TranslationTarget = 'zh-CN' | 'en';
 
@@ -183,7 +184,8 @@ export class ReviewService {
     if (this.contextLengths.has(model)) return this.contextLengths.get(model);
     let value: number | undefined;
     try {
-      value = (await this.client().show(model)).contextLength;
+      const info = await this.client().show(model);
+      value = info.contextLength || info.configuredContextLength ? contextWindow(Number.MAX_SAFE_INTEGER, info.contextLength, info.configuredContextLength) : undefined;
     } catch {
       value = undefined; // older Ollama or no metadata: the configured window is used
     }
@@ -206,7 +208,9 @@ export class ReviewService {
     if (!model) {
       throw new Error(this.state.error ?? 'No local model is available.');
     }
-    const key = cacheKey(model, req, this.options.thinking(), this.options.contextWindow());
+    const window = contextWindow(this.options.contextWindow(), await this.modelContextLength(model));
+    const budget = requestBudget(window, undefined, this.options.thinking() !== 'off');
+    const key = cacheKey(model, req, this.options.thinking(), window);
     const hit = req.noCache ? undefined : this.cache.get(key);
     if (hit) {
       const cached: ReviewResult = { ...hit, id: randomUUID(), cached: true, subject: req.subject, title: req.title, translations: { ...hit.translations }, view: 'original' };
@@ -246,8 +250,10 @@ export class ReviewService {
           result.requests = (result.requests ?? 0) + 1;
           this.set({ current: { ...result } });
           this.inferenceRequests++;
+          const output = Math.min(maxOutputTokens ?? budget.output, budget.output);
+          if (messageTokens(messages) + output + budget.safety > window) throw new Error('Review batch exceeds the model context budget; split the batch.');
           const out = await client.chat(
-            { model, messages, think: thinkParam(model, this.options.thinking()), options: { temperature: 0.2, num_ctx: this.options.contextWindow(), ...(maxOutputTokens ? { num_predict: maxOutputTokens } : {}) } },
+            { model, messages, think: thinkParam(model, this.options.thinking()), options: { temperature: 0.2, num_ctx: window, num_predict: output } },
             { signal, onDelta: (text, kind) => { if (kind === 'thinking') { result.thinking += text; this.emitSoon(); } } },
           );
           result.promptTokens = (result.promptTokens ?? 0) + (out.promptTokens ?? 0);
@@ -262,13 +268,33 @@ export class ReviewService {
         if (done.cacheable) this.cache.set(key, { ...result, translations: {}, view: 'original' });
         return result;
       }
+      const batches = budgetReviewMessages(req.messages, budget.input);
+      if (batches.length > 1) {
+        if (req.reviewOutput) throw new Error('This structured review needs a hunk-aware pipeline; it cannot be silently split.');
+        result.requests = 0;
+        const parts: string[] = [];
+        for (const [index, messages] of batches.entries()) {
+          this.abort.signal.throwIfAborted();
+          result.progress = `Analysing part ${index + 1}/${batches.length}`;
+          this.inferenceRequests++; result.requests++;
+          const output = await this.client().chat({ model, messages, think: thinkParam(model, this.options.thinking()), options: { temperature: 0.2, num_ctx: window, num_predict: budget.output } }, { signal: this.abort.signal });
+          result.promptTokens = (result.promptTokens ?? 0) + (output.promptTokens ?? 0);
+          result.outputTokens = (result.outputTokens ?? 0) + (output.outputTokens ?? 0);
+          result.incomplete ||= output.doneReason === 'length' || !output.content.trim();
+          parts.push(`## Part ${index + 1}/${batches.length}\n\n${output.content || 'No analysis returned; this part is incomplete.'}`);
+        }
+        result.text = 'Source was analysed in bounded parts. Cross-part conclusions are not independently verified; dependencies requiring other parts remain open questions.\n\n' + parts.join('\n\n');
+        result.progress = undefined; result.status = 'done';
+        if (!result.incomplete) this.cache.set(key, { ...result, translations: {}, view: 'original' });
+        return result;
+      }
       this.inferenceRequests++;
       const out = await this.client().chat(
         {
           model,
-          messages: req.messages,
+          messages: batches[0],
           think: thinkParam(model, this.options.thinking()),
-          options: { temperature: 0.2, num_ctx: this.options.contextWindow() },
+          options: { temperature: 0.2, num_ctx: window, num_predict: budget.output },
         },
         {
           signal: this.abort.signal,
@@ -290,7 +316,8 @@ export class ReviewService {
       result.promptTokens = out.promptTokens;
       result.outputTokens = out.outputTokens;
       result.status = 'done';
-      if (!formatted || formatted.cacheable) {
+      result.incomplete = out.doneReason === 'length';
+      if (!result.incomplete && (!formatted || formatted.cacheable)) {
         this.cache.set(key, { ...result, translations: {}, view: 'original' });
       }
       if (this.cache.size > 50) {
@@ -361,9 +388,13 @@ export class ReviewService {
     this.live = result;
     this.set({ busy: true, current: { ...result } });
     try {
+      const window = contextWindow(this.options.contextWindow(), await this.modelContextLength(model));
+      const budget = requestBudget(window);
+      const messages = translatePrompt(result.text, target);
+      if (messageTokens(messages) > budget.input) throw new Error('Translation exceeds the available model context. The original result is preserved; translate a smaller part.');
       this.inferenceRequests++;
       const out = await this.client().chat(
-        { model, messages: translatePrompt(result.text, target), think: thinkParam(model, 'off'), options: { temperature: 0, num_ctx: this.options.contextWindow() } },
+        { model, messages, think: thinkParam(model, 'off'), options: { temperature: 0, num_ctx: window, num_predict: budget.output } },
         {
           signal: this.abort.signal,
           onDelta: (text, kind) => {

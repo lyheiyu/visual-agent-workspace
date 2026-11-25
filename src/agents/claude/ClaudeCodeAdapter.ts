@@ -323,6 +323,10 @@ export class ClaudeCodeAdapter implements StreamingAgentAdapter {
       return;
     }
     if (msg.type === 'result') {
+      const modelUsage = msg.modelUsage as Record<string, { contextWindow?: number }> | undefined;
+      if (modelUsage) for (const [model, usage] of Object.entries(modelUsage)) {
+        if (typeof usage.contextWindow === 'number' && usage.contextWindow > 0) sink.recordExecution?.('context.limit', { owner: 'claude-code', model, contextWindow: usage.contextWindow, source: 'runtime-reported', remainingContext: 'unavailable', management: 'native' });
+      }
       const op = sink.announce({ operationType: 'Analyze', description: `Turn finished (${msg.subtype})` });
       sink.complete(op, {
         outcome: msg.is_error ? 'Failed' : 'Completed',

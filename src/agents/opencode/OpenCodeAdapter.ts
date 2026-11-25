@@ -9,9 +9,12 @@ import { localWorkflowPrompt, LocalWorkflow } from './localWorkflow';
 import { estimateTokens } from '../../analysis/estimateTokens';
 import { scriptChangeRisks, localDependencyIssues } from '../../analysis/codingValidation';
 import { validateJsonCandidate } from '../../analysis/jsonEditing';
+import { expectsStopAfterRejection, nativeRequirements, TaskProgress } from '../taskProgress';
+import { contextCapsule, contextOccupancy, requestBudget } from '../contextManagement';
 import { applyUnifiedDiff } from '../../review/unifiedDiff';
 
 export interface OpenCodeAdapterOptions {
+  initialRequirements?: TaskProgress['requirements'];
   originalRequirements?: string;
   /** Set when this session starts from a reconstructed summary (the prompt already contains it): recorded as reconstructed. */
   reconstructedReason?: string;
@@ -60,15 +63,22 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   private readonly partProgress = new Map<string, { phase: 'thinking' | 'answering'; characters: number }>();
   private turnStartedAt = 0;
   private readonly pendingTodos = new Map<string, string>();
-  private readonly toolOutcomes = new Map<string, { status: string; tool: string; target?: string }>();
+  private readonly toolOutcomes = new Map<string, { status: string; tool: string; target?: string; invalidArguments?: boolean }>();
   private readonly finishedToolCalls = new Set<string>();
   private readonly failedAttempts = new Map<string, number>();
   private originalTask = '';
+  private stopAfterRejection = false;
+  private readonly deniedTools = new Map<string, 'expected-rejection' | 'blocked' | 'cancelled'>();
+  private requirements: TaskProgress['requirements'] = [];
+  private readonly currentToolSignatures = new Set<string>();
+  private readonly contextDecisions: string[] = [];
+  private readonly userInstructions: string[] = [];
   private readonly approvedScripts = new Map<string, { file: string; before: string }>();
   private readonly validationErrors = new Map<string, string[]>();
   private correctionRequested = false;
   private correctionPending = false;
   private userRejected = false;
+  private cancelling = false;
   private readonly failedTests = new Set<string>();
   private sawPassingTest = false;
   private allowCorrection = true;
@@ -77,7 +87,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   private readonly scriptBaselines = new Map<string, string>();
 
   private finishLocalTurn(): void {
-    if (!this.busy || this.stoppingForLimit || this.correctionPending) return;
+    if (!this.busy || this.stoppingForLimit || this.correctionPending || this.cancelling) return;
     this.flushTexts();
     for (const [file, before] of this.scriptBaselines) {
       const baseline = this.diagnosticBaselines.get(file) ?? [];
@@ -99,13 +109,23 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       return;
     }
     const unresolved = [...this.toolOutcomes.values()].filter((entry) => entry.status === 'error');
+    const blocked = [...this.toolOutcomes.values()].filter((entry) => entry.status === 'blocked');
     const pending = [...this.pendingTodos.values()];
-    if (pending.length || unresolved.length || this.validationErrors.size || this.failedTests.size) {
+    const expectedRejections = [...this.toolOutcomes].filter(([signature, entry]) => this.currentToolSignatures.has(signature) && entry.status === 'expected-rejection').length;
+    const cancelled = [...this.toolOutcomes.values()].filter((entry) => entry.status === 'cancelled').length;
+    const hasFailure = unresolved.length + this.validationErrors.size + this.failedTests.size;
+    const state: TaskProgress['state'] = hasFailure || blocked.length || this.requirements.some(r => r.state === 'blocked') ? 'blocked' : this.requirements.some(r => r.state === 'pending') ? 'pending' : this.requirements.some(r => r.state === 'unverified') ? 'unverified' : pending.length ? 'pending' : expectedRejections || this.requirements.length ? 'completed' : 'unverified';
+    this.sink!.reportTaskProgress?.({ state, originalRequest: this.originalTask, requirements: this.requirements,
+      expectedRejections, cancelled, unresolvedFailures: hasFailure,
+      note: expectedRejections ? 'The user-requested stop after rejection was followed. Other requirements retain their recorded status.' : 'Execution status is separate from task progress. Native todo completion is model-reported; semantic correctness is not independently verified.' });
+    this.sink!.recordExecution?.('task.progress', { state, requirements: this.requirements, expectedRejections, cancelled, unresolvedFailures: hasFailure });
+    if (pending.length || unresolved.length || blocked.length || this.validationErrors.size || this.failedTests.size) {
       const id = this.sink!.announce({ operationType: 'Analyze', description: 'Local task has unresolved work' });
       this.sink!.complete(id, { outcome: 'Failed', resultSummary: [
         'Task completion is unverified. Tool errors and pending checklist items need review.',
         ...pending.map((text) => '- Pending: ' + text),
         ...unresolved.map((entry) => '- Unresolved tool failure: ' + entry.tool),
+        ...blocked.map((entry) => '- Blocked by user rejection: ' + entry.tool),
         ...[...this.validationErrors].flatMap(([file, errors]) => errors.map((error) => '- Validation: ' + file + ': ' + error)),
         ...[...this.failedTests].map((command) => '- Failing test: ' + command),
       ].join('\n') });
@@ -121,6 +141,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   private stoppingForLimit = false;
 
   constructor(private readonly options: OpenCodeAdapterOptions) {
+    this.requirements = structuredClone(options.initialRequirements ?? []);
     const p = options.launch.profile;
     this.displayName = `Local agent · OpenCode + Ollama ${options.launch.model} (${p === 'read-only' ? 'read-only' : 'approve edits & commands'})`;
     this.boundary =
@@ -135,6 +156,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     }
     this.root = ctx.workspaceRoot;
     this.originalTask = this.options.originalRequirements ?? ctx.description;
+    this.stopAfterRejection = expectsStopAfterRejection(ctx.description);
     this.sink = sink;
     this.applier = new NormalizedEventApplier(sink);
     const done = new Promise<StreamingRunResult>((resolve) => (this.finish = resolve));
@@ -192,12 +214,20 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     }
     this.correctionRequested = false;
     this.userRejected = false;
+    this.stopAfterRejection = expectsStopAfterRejection(text);
     this.allowCorrection = !/\b(?:do not (?:change|edit)|read.only|only explain|explain only)\b|不要修改|仅解释|只读/i.test(text);
     this.exportChangeRequested = /\b(?:rename|remove|replace|change)\s+(?:the\s+)?(?:public\s+)?(?:exports?|interface)\b|(?:删除|重命名|变更|修改)(?:公开)?(?:导出|接口)/i.test(text);
     await this.prompt(text, attachments);
+    // Only after it was accepted; automatic correction prompts never go through steer().
+    this.userInstructions.push(text.length > 600 ? text.slice(0, 600) + ' [clipped; full text in native history]' : text);
   }
 
   async interrupt(): Promise<void> {
+    this.cancelling = true;
+    this.sink?.reportTaskProgress?.({ state: 'blocked', originalRequest: this.originalTask,
+      requirements: this.requirements.map(req => req.state === 'pending' ? { ...req, state: 'blocked', evidence: req.evidence + ' User cancelled execution.' } : req),
+      expectedRejections: 0, cancelled: 1, unresolvedFailures: [...this.toolOutcomes.values()].filter(outcome => outcome.status === 'error').length,
+      note: 'Execution cancelled by user. Cancellation is not a tool execution failure and does not prove unfinished requirements were completed.' });
     await this.abortTurn();
     this.finish?.({ outcome: 'interrupted' });
   }
@@ -217,21 +247,27 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const { contextLimit, outputLimit } = this.options.launch;
     const system = localWorkflowPrompt(this.options.launch.profile, this.options.workflow, this.root) +
       (contextLimit <= 16384 ? '\n当前上下文较小。每次搜索限定相关目录，每次读取优先不超过120行，每次编辑集中一个定义，保留简短待办。' : '') +
-      '\nOriginal task (reference, retain across compaction):\n' + this.originalTask.slice(0, 4000) +
-      (this.pendingTodos.size ? '\nPending checklist:\n' + [...this.pendingTodos.values()].join('\n').slice(0, 2000) : '');
+      contextCapsule({ original: this.originalTask, current: text, instructions: this.userInstructions.slice(-6),
+        progress: this.requirements.map(r => `[${r.state}] ${r.text}`),
+        decisions: this.contextDecisions.slice(-6),
+        evidence: [...this.toolOutcomes.values()].slice(-8).map(e => `${e.tool}: ${e.status}${e.target ? ' ' + relPath(this.root, e.target) : ''}`),
+      }, Math.min(2500, Math.floor(contextLimit / 5)));
     const mentionedFiles = [...new Set((this.originalTask + '\n' + text).match(/[\w./\\-]+\.(?:[cm]?[jt]sx?|py|md|json)\b/g) ?? [])].slice(0, 12);
     const hints = mentionedFiles.filter((file) => insideWorkspace(this.root, file) && !isSensitive(this.root, file)).map((file) => {
       const absolute = path.resolve(this.root, file);
       return file + (fs.existsSync(absolute) ? ' (exists at this exact workspace-relative path)' : ' (not present at this workspace-relative path)');
     });
     const content = attachmentText(text, attachments) + (hints.length ? '\n\nWorkspace path facts:\n' + hints.join('\n') : '');
-    if (estimateTokens(content) + estimateTokens(system) + outputLimit > contextLimit) {
+    const budget = requestBudget(contextLimit, outputLimit);
+    this.sink?.recordExecution?.('context.budget', { ...budget, source: 'configured ceiling; native tool schemas/history are managed by OpenCode', injectedTokensEstimate: estimateTokens(content) + estimateTokens(system), estimation: 'approximate, not a tokenizer measurement' });
+    if (estimateTokens(content) + estimateTokens(system) + outputLimit + budget.safety > contextLimit) {
       throw new Error('This message and its attachments exceed the local model context budget. Split the input or refer to workspace files by path.');
     }
     this.steps.clear();
     this.failedAttempts.clear();
     this.busy = true;
     this.turnStartedAt = Date.now();
+    this.currentToolSignatures.clear();
     this.partProgress.clear();
     this.sink?.setAwaitingInput?.(false);
     await this.conn!.request('POST', `/session/${this.sessionId}/prompt_async`, {
@@ -280,6 +316,9 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
               outputTokens: (info.tokens.output ?? 0) + (info.tokens.reasoning ?? 0),
               cachedInputTokens: info.tokens.cache?.read,
             });
+            const occupancy = contextOccupancy(this.options.launch.contextLimit,
+              (info.tokens.input ?? 0) + (info.tokens.cache?.read ?? 0) + (info.tokens.cache?.write ?? 0) + (info.tokens.output ?? 0));
+            if (occupancy) sink.recordExecution?.('context.occupancy', { owner: 'local', ...occupancy, management: 'native auto-compaction (OpenCode)' });
           }
           if (info.finish === 'length' && !this.limitedMessages.has(info.id) && (!info.time?.created || info.time.created >= this.turnStartedAt)) {
             this.limitedMessages.add(info.id);
@@ -343,6 +382,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   }
 
   private onPart(part: any): void {
+    if (this.cancelling) return;
     if (!part) {
       return;
     }
@@ -380,6 +420,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
         ? String(part.tool) + JSON.stringify({ command: input.command.trim(), cwd: input.workdir ?? input.cwd ?? this.root })
         : String(part.tool) + JSON.stringify(input);
       const file = input.filePath ?? input.file_path;
+      this.currentToolSignatures.add(signature);
       const target = typeof file === 'string' ? path.resolve(this.root, file) : undefined;
       const successful = state.status === 'completed' && !(typeof state.metadata?.exit === 'number' && state.metadata.exit !== 0);
       if (successful && target && /^(edit|write|multiedit|patch)$/i.test(part.tool)) {
@@ -387,8 +428,25 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
           if (outcome.status === 'error' && outcome.target === target && /^(edit|write|multiedit|patch)$/i.test(outcome.tool)) this.toolOutcomes.delete(oldKey);
         }
       }
-      this.toolOutcomes.set(signature, { status: successful ? 'completed' : 'error', tool: String(part.tool), target });
-      if (state.status === 'error') {
+      const disposition = this.deniedTools.get(key);
+      if (successful && part.tool === 'todowrite') {
+        for (const [oldSignature, old] of this.toolOutcomes) {
+          if (old.tool === 'todowrite' && old.status === 'error' && old.invalidArguments) {
+            this.toolOutcomes.delete(oldSignature);
+            this.sink!.recordExecution?.('tool.recovered', { callID: key, tool: part.tool, priorSignature: oldSignature,
+              evidence: 'A valid native checklist replacement superseded an earlier rejected invalid-arguments update; task requirements are evaluated separately.' });
+          }
+        }
+      }
+      if (successful && this.toolOutcomes.get(signature)?.status === 'error') {
+        this.sink!.recordExecution?.('tool.recovered', { callID: key, tool: part.tool, signature, evidence: 'The same tool and arguments succeeded after an earlier recorded failure.' });
+      }
+      this.sink!.recordExecution?.('tool.disposition', { callID: key, tool: part.tool,
+        executionStatus: state.status, disposition: disposition ?? (successful ? 'succeeded' : 'recoverable-error'),
+        note: successful || disposition ? 'Recorded tool outcome; task progress is evaluated separately.' : 'Recovery is possible; if not resolved, this remains a failure at turn end.' });
+      this.toolOutcomes.set(signature, { status: disposition ?? (successful ? 'completed' : 'error'), tool: String(part.tool), target,
+        invalidArguments: state.status === 'error' && /invalid arguments|SchemaError|expected schema/i.test(String(state.error ?? '')) });
+      if (state.status === 'error' && !disposition) {
         const count = (this.failedAttempts.get(signature) ?? 0) + 1;
         this.failedAttempts.set(signature, count);
         if (count >= 3 && !this.stoppingForLimit) {
@@ -463,6 +521,11 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
 
   private updateTodos(todos: unknown): void {
     if (!Array.isArray(todos)) return;
+    const next = nativeRequirements(todos);
+    const present = new Set(next.map(item => item.text));
+    this.requirements = [...next, ...this.requirements.filter(item => !present.has(item.text)).map(item => item.state === 'completed' ? item : {
+      ...item, state: 'unverified' as const, evidence: 'Omitted from a later native checklist without a recorded completion. Re-add the item with its actual status; omission is not completion.',
+    })];
     this.pendingTodos.clear();
     for (const [index, todo] of todos.slice(0, 30).entries()) {
       if (typeof todo?.content === 'string' && !['completed', 'cancelled'].includes(todo.status)) {
@@ -499,6 +562,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       opId = this.applier!.operationId(key)!;
     }
     const reply = async (r: 'once' | 'reject', message?: string) => {
+      if (r === 'reject' && !this.deniedTools.has(key)) this.deniedTools.set(key, this.stopAfterRejection ? 'expected-rejection' : 'blocked');
       sink.recordExecution?.('permission.reply.requested', { sessionID: this.sessionId, permissionID: req.id, reply: r, message });
       try {
         await this.conn?.request('POST', `/permission/${req.id}/reply`, message ? { reply: r, message } : { reply: r });
@@ -547,6 +611,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     }
     const { decision, reason } = await sink.requestDecision(opId, [warn, ...risks].filter(Boolean).join('\n') || undefined);
     if (decision === 'approved' && !this.stoppingForLimit) {
+      this.contextDecisions.push(`approved ${req.permission}: ${file || command}`);
       if (req.permission === 'edit' && (before !== undefined || after !== undefined) && !this.scriptBaselines.has(file)) this.scriptBaselines.set(file, before ?? '');
       if (req.permission === 'edit' && this.options.diagnostics && !this.diagnosticBaselines.has(file)) {
         this.diagnosticBaselines.set(file, this.options.diagnostics(path.resolve(this.root, file)));
@@ -556,6 +621,8 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       return reply('once');
     }
     this.userRejected = true;
+    this.contextDecisions.push(`${decision}: ${reason ?? 'No reason supplied'}`);
+    this.deniedTools.set(key, decision === 'cancelled' ? 'cancelled' : this.stopAfterRejection ? 'expected-rejection' : 'blocked');
     return reply('reject', reason ?? (decision === 'cancelled' ? 'Task stopped.' : 'Rejected by the user.'));
   }
 

@@ -282,7 +282,8 @@ const v03Cases: Case[] = [
       const previous = fake.respond;
       fake.respond = (request) => {
         const sent = request.messages[1].content as string;
-        const line = /^\s*(\d+) \| .*concentration must be >= 0/m.exec(sent)?.[1];
+        // Hunk line format: "<tag> <old> <new> | text"; an added line has no old number.
+        const line = /^\+ [ \d]*?(\d+) \| .*concentration must be >= 0/m.exec(sent)?.[1];
         const finding = { file: 1, side: 'after', line: Number(line), quote: 'concentration must be >= 0', status: 'change', message: 'Validates the concentration.' };
         return [JSON.stringify([finding, finding, { ...finding, side: 'before', message: 'Reversed evidence.' }])];
       };
@@ -292,7 +293,8 @@ const v03Cases: Case[] = [
         assert.equal(r?.text.match(/Validates the concentration/g)?.length, 1);
         assert.doesNotMatch(r!.text, /Reversed evidence/);
         const sent = fake.chatRequests.at(-1).messages[1].content as string;
-        assert.match(sent, /after function[\s\S]*concentration must be >= 0[\s\S]*before function/);
+        assert.match(sent, /^\+ .*\| .*concentration must be >= 0/m, 'the change is sent as an added hunk line');
+        assert.match(sent, /^@@ /m, 'hunks, not complete before/after files');
         assert.match(sent, /operation #5/);
       } finally {
         fake.respond = previous;

@@ -16,6 +16,7 @@ import { CodexLocation, codexEnvironment } from './codexLocator';
 import { CodexProfile } from './profiles';
 import { ISOLATION_ARGS } from './CodexSession';
 import { SOURCE_EDIT_POLICY } from '../../agents/editPolicy';
+import { contextOccupancy } from '../../agents/contextManagement';
 import {
   ApprovalDecision,
   CommandApprovalParams,
@@ -390,9 +391,14 @@ export class CodexAppServerAdapter implements StreamingAgentAdapter {
         return;
       }
       case 'thread/tokenUsage/updated': {
+        const contextWindow = (n.params as { tokenUsage?: { modelContextWindow?: number } }).tokenUsage?.modelContextWindow;
+        if (typeof contextWindow === 'number' && contextWindow > 0) this.sink?.recordExecution?.('context.limit', { owner: 'codex', contextWindow, source: 'runtime-reported', remainingContext: 'unavailable', management: 'native' });
         // Provider-reported usage of the latest turn (diagnostics only).
         const last = (n.params as { tokenUsage?: { last?: { inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; totalTokens?: number } } }).tokenUsage?.last;
         if (last) this.sink?.reportUsage?.({ inputTokens: last.inputTokens, cachedInputTokens: last.cachedInputTokens, outputTokens: last.outputTokens, totalTokens: last.totalTokens });
+        // Same derivation Codex uses for "context left": last turn's tokens against the model window. Native compaction stays in charge.
+        const occupancy = contextOccupancy(contextWindow, last?.totalTokens);
+        if (occupancy) this.sink?.recordExecution?.('context.occupancy', { owner: 'codex', ...occupancy, management: 'native' });
         return;
       }
       case 'turn/completed': {

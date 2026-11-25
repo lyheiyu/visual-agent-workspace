@@ -144,7 +144,8 @@ ${S('ref.hint')}`,
     const desc = titled(el('div', model.header.taskDescription || S('chat.empty'), 'clamp'), model.header.taskDescription || '');
     header.append(el('strong', model.header.statusLabel, 'status ' + model.header.statusKind), desc, el('small', model.header.workspaceRoot || ''));
     if (model.taskId) header.append(el('small', S('chat.' + model.mode)));
-    if (model.taskId) header.append(button('导出执行记录 / Export execution', () => send({ type: 'exportExecution', taskId: model.taskId })));
+    if (model.taskProgress) header.append(el('small', 'Task: ' + model.taskProgress.state + (model.taskProgress.pending ? ' · ' + model.taskProgress.pending + ' remaining' : '')));
+    if (model.taskId) header.append(button('导出会话 / Export Session', () => send({ type: 'exportExecution', taskId: model.taskId })));
     if (model.recovered) header.append(el('small', S('chat.recovered'), 'warn'));
     if (model.selectedModel) header.append(el('small', model.selectedModel));
     if (model.profile) header.append(el('small', S(model.profile)));

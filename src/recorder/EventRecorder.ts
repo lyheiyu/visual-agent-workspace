@@ -177,7 +177,7 @@ export class EventRecorder {
     const task = this.requireTask(taskId);
     const events = task.executionEvents ??= [];
     if (events.length >= 10000) { task.droppedExecutionEvents = (task.droppedExecutionEvents ?? 0) + 1; }
-    else events.push({ timestamp: this.now(), kind, data: JSON.parse(JSON.stringify(data ?? null, (key, value) => {
+    else events.push({ timestamp: this.now(), kind, nativeSessionId: task.session?.id, provider: task.session?.provider, data: JSON.parse(JSON.stringify(data ?? null, (key, value) => {
       if (typeof value !== 'string') return value;
       if (/^(authorization|password|passwd|api[_-]?key|access[_-]?token|secret)$/i.test(key)) return '[REDACTED]';
       return sanitize(value, this.maxFieldChars);
@@ -185,7 +185,14 @@ export class EventRecorder {
     this.commit({ kind: 'task', task: clone(task) });
   }
 
-  executionExport(taskId: string): unknown {
+  setTaskProgress(taskId: string, progress: NonNullable<TaskRecord['progress']>): void {
+    const task = this.requireTask(taskId);
+    task.progress = { ...clone(progress), originalRequest: this.clean(progress.originalRequest) ?? '', note: this.clean(progress.note) ?? '',
+      requirements: progress.requirements.map(req => ({ ...req, text: this.clean(req.text) ?? '', evidence: this.clean(req.evidence) ?? '' })) };
+    this.commit({ kind: 'task', task: clone(task) });
+  }
+
+  executionExport(taskId: string) {
     const task = this.requireTask(taskId);
     const history = this.exportHistory();
     const operations = history.operations.filter((op) => op.taskId === taskId);
@@ -235,11 +242,18 @@ export class EventRecorder {
     const commands = ops.filter((op) => op.command);
     const failures = ops.filter((op) => op.status === 'Failed');
     turn.status = status;
+    if (task.progress && status === 'Failed' && task.progress.state !== 'blocked') {
+      task.progress = { ...task.progress, state: 'blocked', unresolvedFailures: task.progress.unresolvedFailures + 1,
+        note: 'Execution failed: ' + (this.clean(error) ?? 'see recorded runtime error') + '. Previous progress is not evidence that this turn completed.' };
+    }
+    turn.progress = task.progress ? clone(task.progress) : undefined;
     turn.finishedAt = this.now();
     turn.failedOperations = ops.filter((op) => op.status === 'Failed').length;
     turn.report = this.clean([
       `第 ${turn.number} 轮 / Turn ${turn.number} · ${status === 'Completed' && failures.length ? '本轮结束，有失败操作 / Finished with failed operations' : status}`,
       ...(error ? [`错误 / Error: ${error}`] : []),
+      ...(turn.progress ? [`Task progress: ${turn.progress.state}. ${turn.progress.note}`] : []),
+      ...(turn.progress && failures.length ? ['Failed-operation counts describe execution history. Task progress separately identifies outstanding work; recovered errors are not erased.'] : []),
       edits.length ? '文件修改 / File edits:\n' + collapseRepeats(edits.map((op) => `- ${(op.associatedChangeIds?.length ?? 0) > 1 ? op.description : op.filePath ?? op.description}: ${op.status}${op.simulated ? ' [SIMULATED]' : ''}`)).join('\n') : '本轮没有记录到文件修改 / No recorded file edits.',
       commands.length ? '命令和测试 / Commands and tests:\n' + collapseRepeats(commands.map((op) => `- ${op.command!.command}: ${op.status}, exit ${op.command!.exitCode ?? 'unknown'}${op.simulated ? ' [SIMULATED]' : ''}`)).join('\n') : '本轮未执行命令或测试 / No recorded commands or tests.',
       ...(failures.length ? ['失败详情 / Failure details:\n' + collapseRepeats(failures.map((op) => `- ${op.description}: ${(op.resultSummary ?? '').slice(0, 1500)}`)).slice(0, 10).join('\n')] : []),

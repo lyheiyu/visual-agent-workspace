@@ -19,6 +19,13 @@ export function buildTaskSummary(
   lines.push(`- **Task:** ${task.description}`);
   lines.push(`- **Agent:** ${task.adapterName}`);
   lines.push(`- **Final status:** ${finalStatus}`);
+  if (task.progress) lines.push(`- **Task progress:** ${task.progress.state}. ${task.progress.note}`);
+  if (task.progress?.requirements.length) {
+    lines.push(`- **Native checklist:** ${task.progress.requirements.filter(r => r.state === 'completed').length}/${task.progress.requirements.length} reported complete`);
+    for (const requirement of task.progress.requirements.filter(r => r.state !== 'completed').slice(0, 10)) {
+      lines.push(`  - [${requirement.state}] ${requirement.text}`);
+    }
+  }
   lines.push(`- **Started:** ${task.startedAt}`);
   if (error) {
     lines.push(`- **Error:** ${error}`);

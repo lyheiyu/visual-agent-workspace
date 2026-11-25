@@ -271,7 +271,7 @@ export class AgentLauncher {
     const reconstruct = (why?: string) => (this.sessions ? this.sessions.reconstructedContext(task, this.recorder.getOperations(taskId), why) : continuationContext(task, this.recorder.getOperations(taskId)));
     const prompt = nativeSession ? (this.sessions?.changeNote(taskId) ?? '') + instruction : reconstruct(reason) + instruction;
     this.navigator.setRoot(selection.workspaceRoot);
-    this.controller.start(prompt, this.createAdapter(selection, model, nativeSession, claude, { reconstructedContext: reconstruct, reason, originalRequirements: task.description }), selection.workspaceRoot, { taskId, userMessage: instruction, attachments });
+    this.controller.start(prompt, this.createAdapter(selection, model, nativeSession, claude, { reconstructedContext: reconstruct, reason, originalRequirements: task.description, initialRequirements: task.progress?.requirements }), selection.workspaceRoot, { taskId, userMessage: instruction, attachments });
     this.pendingSave.set(taskId, selection);
     this.log.appendLine(`[launcher] continuing ${taskId}: ${nativeSession ? `resuming native ${selection.provider} session ${nativeSession}` : `new ${selection.provider} session with reconstructed context (${reason})`}; model=${selection.model}`);
     return true;
@@ -285,7 +285,7 @@ export class AgentLauncher {
     m: ModelOption,
     resumeSessionId?: string,
     claude = this.claudeRuntime,
-    continuation?: { reconstructedContext: (reason?: string) => string; reason?: string; originalRequirements?: string },
+    continuation?: { reconstructedContext: (reason?: string) => string; reason?: string; originalRequirements?: string; initialRequirements?: import('./taskProgress').TaskProgress['requirements'] },
   ): StreamingAgentAdapter {
     if (sel.provider === 'codex') {
       const loc = locateCodex(this.cfg().get<string>('codex.executablePath', '').trim() || undefined)!;
@@ -306,6 +306,7 @@ export class AgentLauncher {
         resumeSessionId,
         workflow: this.cfg().get<'plan-files' | 'direct'>('local.workflow', 'plan-files'),
         originalRequirements: continuation?.originalRequirements,
+        initialRequirements: continuation?.initialRequirements,
         diagnostics: (absolutePath) => vscode.languages.getDiagnostics(vscode.Uri.file(absolutePath))
           .filter((diagnostic) => diagnostic.severity === vscode.DiagnosticSeverity.Error)
           .map((diagnostic) => diagnostic.message),

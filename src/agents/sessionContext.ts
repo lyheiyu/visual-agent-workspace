@@ -193,6 +193,8 @@ export class SessionContextTracker {
     return [
       `[Reconstructed context: the previous native session could not be continued${reason ? ` (${clip(reason, 200)})` : ''}. This is a short summary, not that session's context.]`,
       `Task: ${clip(task.description, 600)}`,
+      task.progress && `Recorded requirements (${task.progress.state}; native checklist reports are not semantic verification):\n${task.progress.requirements.map(r => `[${r.state}] ${r.text}`).join('\n').slice(0, 2000)}`,
+      operations.filter(o => o.status === 'Rejected' || o.status === 'Cancelled').slice(-5).map(o => `User decision: ${clip(o.description, 160)} — ${o.status}; ${clip(o.history.at(-1)?.note ?? 'no reason recorded', 200)}`).join('\n'),
       recent && `Recent messages:\n${recent}`,
       changedByAgent.length ? `Files you changed earlier: ${changedByAgent.join(', ')}` : '',
       inspected.length ? `Files you inspected earlier (re-read the ones you need; do not re-list the project unless necessary): ${inspected.join(', ')}` : '',

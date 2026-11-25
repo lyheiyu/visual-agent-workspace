@@ -11,6 +11,103 @@ import { buildActivityViewModel } from '../ui/viewModel';
 
 const root = path.join(os.tmpdir(), 'vaw-session-contract');
 
+test('user cancellation keeps cancellation progress despite late native idle events', async () => {
+  const fake = new FakeOpenCode();
+  fake.turns = [async s => {
+    s.assistant(); s.tool('waiting-command', 'bash', 'running', { command: 'node --help' });
+    await s.permission('cancelled-permission', 'bash', 'waiting-command', { command: 'node --help' });
+    s.idle();
+  }];
+  const r = new EventRecorder(); const c = controller(r);
+  const id = c.start('Run a command', adapter(fake), root);
+  while (!c.getSnapshot().awaitingApprovalFor) await new Promise(resolve => setTimeout(resolve, 5));
+  c.stop(); await c.whenIdle();
+  assert.equal(r.getTask(id)?.status, 'Stopped');
+  assert.equal(r.getTask(id)?.progress?.cancelled, 1);
+  assert.equal(r.getTask(id)?.progress?.unresolvedFailures, 0);
+  assert.ok(!r.getOperations(id).some(op => op.description === 'Local task has unresolved work'));
+});
+
+for (const expected of [true, false]) test(`user rejection is ${expected ? 'expected control flow' : 'blocked work'}, not an execution failure`, async () => {
+  const fake = new FakeOpenCode();
+  fake.turns = [async s => {
+    s.assistant();
+    s.tool('denied', 'bash', 'running', { command: 'node --help' });
+    await s.permission('permission-denied', 'bash', 'denied', { command: 'node --help' });
+    s.tool('denied', 'bash', 'error', { command: 'node --help' }, { error: 'User rejected command' });
+    s.idle();
+  }];
+  const r = new EventRecorder(); const c = controller(r);
+  const id = c.start(expected ? 'Run node --help. If rejected, report rejection and stop.' : 'Run node --help.', adapter(fake), root);
+  while (!c.getSnapshot().awaitingApprovalFor) await new Promise(resolve => setTimeout(resolve, 5));
+  c.reject(c.getSnapshot().awaitingApprovalFor!, 'No execution permitted');
+  await ready(c);
+  assert.equal(r.getTask(id)?.progress?.state, expected ? 'completed' : 'blocked');
+  assert.equal(r.getTask(id)?.progress?.unresolvedFailures, 0);
+  assert.equal(r.getTask(id)?.progress?.expectedRejections, expected ? 1 : 0);
+  assert.ok(!r.getOperations(id).some(op => op.resultSummary?.includes('Unresolved tool failure: bash')));
+  assert.equal(fake.requests.filter(request => request.route.endsWith('/prompt_async')).length, 1);
+  await c.endSession(); await c.whenIdle();
+  assert.equal(r.getTask(id)?.turns?.[0].progress?.state, expected ? 'completed' : 'blocked');
+  assert.match(r.getTask(id)?.summary ?? '', /Task progress/);
+});
+
+test('native checklist keeps completed, pending, blocked and unknown items across continuation', async () => {
+  const fake = new FakeOpenCode();
+  fake.turns = [async s => {
+    s.assistant();
+    s.tool('plan', 'todowrite', 'completed', { todos: [
+      { content: 'Done', status: 'completed' }, { content: 'Next', status: 'pending' },
+      { content: 'Needs user input', status: 'blocked' }, { content: 'Unknown evidence', status: 'unknown' },
+    ] }); s.idle();
+  }, async s => { s.assistant('followup'); s.idle(); }];
+  const r = new EventRecorder(); const c = controller(r);
+  const id = c.start('Complete all requirements', adapter(fake), root);
+  await ready(c);
+  assert.deepEqual(r.getTask(id)?.progress?.requirements.map(req => req.state), ['completed', 'pending', 'blocked', 'unverified']);
+  await c.steer('Continue remaining work'); await ready(c);
+  assert.equal(r.getTask(id)?.progress?.state, 'blocked');
+  assert.equal(r.getTask(id)?.session?.id, fake.sessionId);
+  await c.endSession(); await c.whenIdle();
+});
+
+test('successful native plan and recovered command produce completed progress without rewriting failed evidence', async () => {
+  const fake = new FakeOpenCode();
+  fake.turns = [async s => {
+    s.assistant();
+    s.tool('initial', 'bash', 'completed', { command: 'node --version' }, { metadata: { exit: 1 } });
+    s.tool('recovered', 'bash', 'completed', { command: 'node --version' }, { metadata: { exit: 0 } });
+    s.tool('bad-plan', 'todowrite', 'error', { todos: [{ title: 'wrong key' }] }, { error: 'invalid arguments: SchemaError Missing content' });
+    s.tool('done', 'todowrite', 'completed', { todos: [{ content: 'Verify runtime version', status: 'completed' }] });
+    s.idle();
+  }];
+  const r = new EventRecorder(); const c = controller(r);
+  const id = c.start('Verify runtime version', adapter(fake), root);
+  await ready(c);
+  assert.equal(r.getTask(id)?.progress?.state, 'completed');
+  assert.equal(r.getTask(id)?.progress?.unresolvedFailures, 0);
+  assert.ok(r.getOperations(id).some(op => op.status === 'Failed'), 'original failed operation remains factual history');
+  assert.ok(r.getTask(id)?.executionEvents?.some(event => event.kind === 'tool.recovered'));
+  await c.endSession(); await c.whenIdle();
+});
+
+test('omitting an unfinished native checklist requirement cannot mark it completed', async () => {
+  const fake = new FakeOpenCode();
+  fake.turns = [async s => {
+    s.assistant();
+    s.tool('initial-list', 'todowrite', 'completed', { todos: [{ content: 'Required work', status: 'pending' }] });
+    s.tool('empty-list', 'todowrite', 'completed', { todos: [] });
+    s.idle();
+  }];
+  const r = new EventRecorder(); const c = controller(r);
+  const id = c.start('Do required work', adapter(fake), root);
+  await ready(c);
+  assert.equal(r.getTask(id)?.progress?.state, 'unverified');
+  assert.equal(r.getTask(id)?.progress?.requirements[0].text, 'Required work');
+  assert.match(r.getTask(id)?.progress?.requirements[0].evidence ?? '', /Omitted/);
+  await c.endSession(); await c.whenIdle();
+});
+
 test('OpenCode usage includes cache and reasoning once per completed message', async () => {
   const fake = new FakeOpenCode();
   fake.turns = [async (s) => {

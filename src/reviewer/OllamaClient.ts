@@ -47,6 +47,7 @@ export interface ChatResult {
 }
 
 export interface ModelInfo {
+  configuredContextLength?: number;
   /** The model's trained context length (model_info.<arch>.context_length), if reported. */
   contextLength?: number;
 }
@@ -133,7 +134,7 @@ export class OllamaClient {
       throw this.wrap(err);
     }
     if (!res.ok) throw new OllamaError(res.status === 404 ? 'model-not-found' : 'http', `Ollama returned ${res.status} for /api/show`);
-    let body: { model_info?: Record<string, unknown> };
+    let body: { model_info?: Record<string, unknown>; parameters?: string };
     try {
       body = (await res.json()) as typeof body;
     } catch {
@@ -141,7 +142,9 @@ export class OllamaClient {
     }
     const key = Object.keys(body.model_info ?? {}).find((k) => /.context_length$/.test(k));
     const value = key ? Number(body.model_info![key]) : NaN;
-    return { contextLength: Number.isFinite(value) && value > 0 ? value : undefined };
+    const configured = Number(/^num_ctx\s+(\d+)\s*$/m.exec(body.parameters ?? '')?.[1]);
+    return { contextLength: Number.isFinite(value) && value > 0 ? value : undefined,
+      ...(Number.isFinite(configured) && configured > 0 ? { configuredContextLength: configured } : {}) };
   }
 
   /** Streaming chat. `onDelta` receives content and thinking tokens as they arrive. */

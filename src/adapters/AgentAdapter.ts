@@ -152,6 +152,7 @@ export interface OperationCompletion {
  * never touch the recorder or the UI directly.
  */
 export interface OperationSink {
+  reportTaskProgress?(progress: import('../agents/taskProgress').TaskProgress): void;
   recordExecution?(kind: string, data: unknown): void;
   /** Record an operation the agent announced. Status: Proposed, enforcement: none. */
   announce(op: AnnouncedOperation): string;

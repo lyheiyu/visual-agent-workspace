@@ -18,6 +18,7 @@ import { redactSecrets } from '../recorder/redaction';
 import { innermost, listFunctionRanges } from '../navigation/symbolSearch';
 import { parseScriptSymbols } from '../navigation/scriptSymbols';
 import { createUnifiedDiff, parseHunks } from '../review/unifiedDiff';
+import { contextWindow, requestBudget } from '../agents/contextManagement';
 import type { ChatMessage, ChatResult } from './OllamaClient';
 import { languageDirective, ResponseLanguage } from './prompts';
 import { formatReviewOutput, itemEntry, itemLabel, ReviewOutputContext, VerifiedItem, verifyReviewItems } from './reviewOutput';
@@ -137,10 +138,9 @@ export interface ContextBudget {
 }
 
 export function contextBudget(o: { setting: number; modelLength?: number; thinking: 'off' | 'low' | 'on'; maxChars: number }): ContextBudget {
-  const window = Math.max(1024, o.modelLength ? Math.min(o.setting, o.modelLength) : o.setting);
-  // Thinking models spend part of the window on reasoning before the answer.
-  const responseReserve = o.thinking === 'off' ? Math.max(1024, Math.floor(window * 0.25)) : Math.max(2048, Math.floor(window * 0.35));
-  const safety = Math.max(256, Math.floor(window * 0.1));
+  // Shared formula with ReviewService's per-request guard, so a planned batch always passes that guard.
+  const shared = requestBudget(Math.max(1024, contextWindow(o.setting, o.modelLength)), undefined, o.thinking !== 'off');
+  const { window, output: responseReserve, safety } = shared;
   const system = Math.max(...[systemPrompt('en', true, true), synthesisSystem('en')].map(estimateTokens)) + 64; // + chat-template overhead
   const input = Math.max(200, Math.min(window - responseReserve - safety - system, Math.floor(o.maxChars / 3)));
   return { window, setting: o.setting, modelLength: o.modelLength, responseReserve, safety, system, input };

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventRecorder, MemoryHistoryStorage } from '../recorder/EventRecorder';
+import { formatSessionExport } from '../export/sessionExport';
 
 test('execution export persists actual evidence and isolates conversations', () => {
   const store = new MemoryHistoryStorage();
@@ -17,4 +18,14 @@ test('execution export persists actual evidence and isolates conversations', () 
   assert.ok(!JSON.stringify(result).includes('other conversation'));
   assert.equal(result.coverage.droppedEvents, 0);
   assert.match(result.coverage.nativeHistoryBeforeCapture, /Unavailable/);
+  const json = formatSessionExport(result, 'json');
+  assert.equal(JSON.parse(json).task.taskId, a.taskId);
+  const markdown = formatSessionExport(result, 'markdown');
+  assert.match(markdown, /actual result/);
+  assert.match(markdown, /Native session: Unavailable/);
+  assert.ok(!markdown.includes('other conversation'));
+  assert.ok(!markdown.includes('private-value'));
+  store.save(r.exportHistory());
+  const restored = new EventRecorder(store);
+  assert.equal((restored.executionExport(a.taskId).task.executionEvents![0].data as any).result, 'actual result');
 });

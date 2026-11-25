@@ -2,13 +2,12 @@ import * as vscode from 'vscode';
 import * as path from 'node:path';
 import { EventRecorder } from '../recorder/EventRecorder';
 import { ChangeReviewManager } from '../review/ChangeReviewManager';
-import { extractChangeContext } from './changeContext';
 import { contextBudget, diffHunks, explainDiff } from './diffBatches';
 import { FunctionRange, guessLanguage, innermost, listFunctionRanges } from '../navigation/symbolSearch';
 import { extractErrorLocations, findCallees, findCallSites, referencedModuleDefinitions, SourceFile } from '../analysis/staticAnalysis';
 import { AgentOperation } from '../types/events';
 import { ReviewRequest, ReviewResult, ReviewService } from './ReviewService';
-import { CodeBlock, explainCommandPrompt, explainErrorPrompt, explainFunctionPrompt, impactPrompt, reviewChangesPrompt } from './prompts';
+import { CodeBlock, explainCommandPrompt, explainErrorPrompt, explainFunctionPrompt, impactPrompt } from './prompts';
 import { describeCommand } from '../analysis/commandInfo';
 import { redactSecrets } from '../recorder/redaction';
 import { localizeError, normalizeLanguage, t, UiLanguage } from '../i18n/i18n';
@@ -130,32 +129,7 @@ export class ReviewerController implements vscode.TextDocumentContentProvider, v
       const content = await this.changes.getContent(id);
       return { content, filePath: content?.change.filePath ?? this.recorder.getChange(id)?.filePath ?? id };
     }));
-    if (explainOnly) return this.explainDiff(op, contents, relPath, fnName);
-    const files = contents.map(({ content, filePath }) => ({
-      filePath,
-      ...extractChangeContext(filePath, content?.original ?? '', content?.proposed ?? '', !!content && !content.note),
-    }));
-    const file = relPath ?? files[0].filePath;
-    let intent = '';
-    if (explainOnly) {
-      const task = this.recorder.getTask(op.taskId);
-      const request = task?.messages?.slice().reverse().find((message) => message.role === 'user' && message.timestamp <= op.timestamp)?.text ?? task?.description;
-      intent = [...new Set([request, op.rationale])].filter((value): value is string => !!value)
-        .map((value) => truncate(value.replace(/\s+/g, ' '), 160)).join(' / ');
-    }
-    const built = reviewChangesPrompt(
-      files,
-      `operation #${op.sequenceNumber} (${op.status})${intent ? `\nRecorded intent: ${intent}` : ''}`,
-      this.budget(),
-      this.responseLanguage(),
-      explainOnly,
-    );
-    return this.execute({
-      kind: 'review',
-      title: `${explainOnly ? 'Explain diff' : 'Review change'} ${files.length === 1 ? file : `${files.length} files`} (op #${op.sequenceNumber})`,
-      subject: { filePath: file, functionName: fnName, operationId: op.operationId, taskId: op.taskId },
-      ...built,
-    });
+    return this.explainDiff(op, contents, relPath, fnName, explainOnly);
   }
 
   /**
@@ -163,7 +137,7 @@ export class ReviewerController implements vscode.TextDocumentContentProvider, v
    * context window; one request when it fits, otherwise sequential batches plus one overall explanation.
    * Read-only: nothing is written; only an explicit user action starts it.
    */
-  private async explainDiff(op: AgentOperation, contents: Array<{ content: Awaited<ReturnType<ChangeReviewManager['getContent']>>; filePath: string }>, relPath?: string, fnName?: string): Promise<ReviewResult> {
+  private async explainDiff(op: AgentOperation, contents: Array<{ content: Awaited<ReturnType<ChangeReviewManager['getContent']>>; filePath: string }>, relPath?: string, fnName?: string, explainOnly = true): Promise<ReviewResult> {
     const files = contents.map(({ content, filePath }) =>
       diffHunks(filePath, content?.original ?? '', content?.proposed ?? '', !!content && !content.note));
     const task = this.recorder.getTask(op.taskId);
@@ -186,7 +160,7 @@ export class ReviewerController implements vscode.TextDocumentContentProvider, v
     const file = relPath ?? files[0].filePath;
     return this.execute({
       kind: 'review',
-      title: `Explain diff ${files.length === 1 ? file : `${files.length} files`} (op #${op.sequenceNumber})`,
+      title: `${explainOnly ? 'Explain diff' : 'Review change'} ${files.length === 1 ? file : `${files.length} files`} (op #${op.sequenceNumber})`,
       subject: { filePath: file, functionName: fnName, operationId: op.operationId, taskId: op.taskId },
       messages: [],
       context: '',

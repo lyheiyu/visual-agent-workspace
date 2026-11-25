@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { estimateTokens } from '../analysis/estimateTokens';
 import { FunctionRange, listFunctionRanges } from '../navigation/symbolSearch';
 import { redactSecrets } from '../recorder/redaction';
 import { ChatMessage } from './OllamaClient';
@@ -41,6 +42,7 @@ export interface ChunkPlan {
 }
 
 export interface PlanOptions {
+  maxChunkTokens?: number;
   /** Max characters of numbered source per chunk. */
   maxChunkChars: number;
   maxChunks: number;
@@ -63,10 +65,13 @@ export function planChunks(text: string, family: 'python' | 'c-like', span: Line
   const requested = { startLine: clamp(span.startLine, 1, lines.length), endLine: clamp(span.endLine, 1, lines.length) };
   if (requested.endLine < requested.startLine) requested.endLine = requested.startLine;
   const defs = listFunctionRanges(text, family).map((d) => ({ ...d, startLine: d.startLine + 1, endLine: d.endLine + 1 }));
-  const max = Math.max(400, options.maxChunkChars);
+  const charLimit = Math.max(400, options.maxChunkChars);
+  const max = options.maxChunkTokens ? 1 : charLimit;
+  const unitCost = (line: string) => options.maxChunkTokens
+    ? Math.max(lineCost(line) / charLimit, (estimateTokens(line) + 6) / Math.max(32, options.maxChunkTokens)) : lineCost(line);
   const cost = (a: number, b: number) => {
     let c = 0;
-    for (let i = a; i <= b; i++) c += lineCost(lines[i - 1] ?? '');
+    for (let i = a; i <= b; i++) c += unitCost(lines[i - 1] ?? '');
     return c;
   };
   const signature = (d: FunctionRange) => {
@@ -93,8 +98,8 @@ export function planChunks(text: string, family: 'python' | 'c-like', span: Line
       let s = a;
       while (s <= b) {
         let e = s;
-        let used = lineCost(lines[s - 1] ?? '');
-        while (e < b && used + lineCost(lines[e] ?? '') <= max) used += lineCost(lines[e++] ?? '');
+        let used = unitCost(lines[s - 1] ?? '');
+        while (e < b && used + unitCost(lines[e] ?? '') <= max) used += unitCost(lines[e++] ?? '');
         if (e < b) {
           for (let k = e; k > s + Math.floor((e - s) * 0.6); k--) {
             if (!(lines[k - 1] ?? '').trim()) {
@@ -446,6 +451,7 @@ export interface ExplanationPart {
 }
 
 export interface ExplanationRecord {
+  contextWindow?: number;
   id: string;
   createdAt: string;
   finishedAt?: string;

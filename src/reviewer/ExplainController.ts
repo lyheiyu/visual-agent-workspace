@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { contextWindow } from '../agents/contextManagement';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { findCallSites, referencedModuleDefinitions } from '../analysis/staticAnalysis';
@@ -164,7 +165,7 @@ export class ExplainController implements vscode.Disposable {
       target = { startLine: 1, endLine: doc.lineCount };
     }
     const mode = args.mode ?? this.context.globalState.get<ExplainMode>(MODE_KEY, 'structured');
-    return this.run(this.newRecord(doc, scope, mode, target), options.noCache === true);
+    return this.run(await this.newRecord(doc, scope, mode, target), options.noCache === true);
   }
 
   /** Re-run (or run for the first time in another mode) the current record's target. */
@@ -386,14 +387,19 @@ export class ExplainController implements vscode.Disposable {
     return pick?.scope;
   }
 
-  private newRecord(doc: vscode.TextDocument, scope: ExplainScope, mode: ExplainMode, target: ExplanationRecord['target']): ExplanationRecord {
+  private async newRecord(doc: vscode.TextDocument, scope: ExplainScope, mode: ExplainMode, target: ExplanationRecord['target']): Promise<ExplanationRecord> {
     const text = doc.getText();
     const cfg = vscode.workspace.getConfiguration('visualAgent.reviewer');
+    if (this.reviewer.service.getState().connection !== 'connected') await this.reviewer.service.refreshModels();
+    const model = this.reviewer.service.getState().selectedModel;
+    const window = contextWindow(cfg.get<number>('contextWindow', 8192), model ? await this.reviewer.service.modelContextLength(model) : undefined);
     const plan = planChunks(text, languageFamily(doc.languageId, doc.fileName), target, {
-      maxChunkChars: chunkBudget(cfg.get<number>('contextWindow', 8192), cfg.get<number>('maxContextChars', 12000)),
+      maxChunkChars: chunkBudget(window, cfg.get<number>('maxContextChars', 12000)),
+      maxChunkTokens: Math.max(128, Math.floor(window * 0.45) - 900),
       maxChunks: Math.max(1, cfg.get<number>('explainMaxParts', 8)),
     });
     const record: ExplanationRecord = {
+      contextWindow: window,
       id: randomUUID(),
       createdAt: new Date().toISOString(),
       file: {
@@ -475,7 +481,7 @@ export class ExplainController implements vscode.Disposable {
           partTexts: done.map((p) => ({ span: p.chunk, text: p.text })),
           outline: fileOutline,
           language: record.language,
-          budgetChars: chunkBudget(cfg.get<number>('contextWindow', 8192), cfg.get<number>('maxContextChars', 12000)),
+          budgetChars: chunkBudget(record.contextWindow ?? cfg.get<number>('contextWindow', 8192), cfg.get<number>('maxContextChars', 12000)),
           scope: record.scope,
         });
         await this.runPart(record, synthesis, built, 'overall', noCache);
