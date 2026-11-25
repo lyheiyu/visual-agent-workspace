@@ -730,7 +730,8 @@ export class AgentController {
         this.recorder.setSession(ctx.taskId, session);
         this.sessionEmitter.fire({ kind: 'session', taskId: ctx.taskId, session });
       },
-      reportUsage: (usage) => this.sessionEmitter.fire({ kind: 'usage', taskId: ctx.taskId, usage }),
+      recordExecution: (kind, data) => this.recorder.recordExecution(ctx.taskId, kind, data),
+      reportUsage: (usage) => { this.recorder.recordExecution(ctx.taskId, 'usage', usage); this.sessionEmitter.fire({ kind: 'usage', taskId: ctx.taskId, usage }); },
       setPreview: (p) => {
         if (this.stopRequested) return;
         const had = !!this.preview;

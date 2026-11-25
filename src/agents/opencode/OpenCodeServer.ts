@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as net from 'node:net';
 import * as path from 'node:path';
 import { SENSITIVE_PATH } from '../toolMapping';
+import { installJsonTool } from './jsonTool';
 
 /** One OpenCode server connection (real process or test fake). */
 export interface OpenCodeConnection {
@@ -117,7 +118,7 @@ export function isSensitiveRelative(rel: string): boolean {
 
 /** Everything that determines a server's behaviour. A server is reused only for an identical key. */
 export function serverKey(l: OpenCodeLaunch): string {
-  return createHash('sha256').update(JSON.stringify([path.resolve(l.executable), path.resolve(l.homeDir), buildOpenCodeConfig(l)])).digest('hex');
+  return createHash('sha256').update(JSON.stringify(['trusted-runtime-v1', path.resolve(l.executable), path.resolve(l.homeDir), buildOpenCodeConfig(l)])).digest('hex');
 }
 
 export function newServerPassword(): string {
@@ -136,6 +137,8 @@ export interface ServerEndpoint {
 }
 
 export function serverEnv(l: OpenCodeLaunch, password: string): NodeJS.ProcessEnv {
+  const runtimeHome = path.join(l.homeDir, 'trusted-runtime-v1');
+  installJsonTool(runtimeHome);
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const k of Object.keys(env)) {
     if (/^(VSCODE_|ELECTRON_|OPENCODE_)/i.test(k)) {
@@ -143,11 +146,16 @@ export function serverEnv(l: OpenCodeLaunch, password: string): NodeJS.ProcessEn
     }
   }
   return Object.assign(env, {
-    XDG_CONFIG_HOME: path.join(l.homeDir, 'config'),
+    XDG_CONFIG_HOME: path.join(runtimeHome, 'config'),
     XDG_DATA_HOME: path.join(l.homeDir, 'data'),
     XDG_CACHE_HOME: path.join(l.homeDir, 'cache'),
     XDG_STATE_HOME: path.join(l.homeDir, 'state'),
-    OPENCODE_CONFIG_CONTENT: JSON.stringify(buildOpenCodeConfig(l)),
+    ...(process.env.VAW_STAGE_TRACE ? { VAW_STAGE_TRACE: process.env.VAW_STAGE_TRACE } : {}),
+    OPENCODE_DISABLE_PROJECT_CONFIG: '1',
+    OPENCODE_DISABLE_DEFAULT_PLUGINS: '1',
+    OPENCODE_DISABLE_EXTERNAL_SKILLS: '1',
+    OPENCODE_DISABLE_CLAUDE_CODE: '1',
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({ ...buildOpenCodeConfig(l), lsp: false, formatter: false }),
     OPENCODE_DISABLE_AUTOUPDATE: '1',
     // Only clients holding this password (this extension) can use the server, even on loopback.
     OPENCODE_SERVER_PASSWORD: password,

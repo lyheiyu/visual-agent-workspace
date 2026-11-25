@@ -109,6 +109,8 @@ export interface AgentOperation {
 }
 
 export interface TaskRecord {
+  executionEvents?: Array<{ timestamp: string; kind: string; data: unknown }>;
+  droppedExecutionEvents?: number;
   taskId: string;
   description: string;
   source: AgentSourceId;

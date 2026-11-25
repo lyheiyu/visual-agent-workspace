@@ -4,6 +4,7 @@ import { AnnouncedOperation } from '../adapters/AgentAdapter';
 import { analyzeFileChange } from '../analysis/changeAnalysis';
 import { isInside } from '../navigation/pathSafety';
 import { createUnifiedDiff, parseHunks } from '../review/unifiedDiff';
+import { applyJsonEdits, JsonEdit } from '../analysis/jsonEditing';
 
 /**
  * Shared mapping for agents with file/shell tools (OpenCode, Claude Code).
@@ -67,6 +68,10 @@ export function readTextSafe(p: string): string | undefined {
 export function mapToolCall(call: ToolCall): AnnouncedOperation {
   const t = call.tool.toLowerCase();
   const input = call.input ?? {};
+  if (t === 'json_edit') {
+    if (['stage', 'read', 'discard'].includes(String(input.action))) return { externalId: call.externalId, operationType: input.action === 'read' ? 'Read' : 'Analyze', description: `JSON ${input.action}: ${String(input.filePath ?? '')} (workspace unchanged)` };
+    return mapToolCall({ ...call, tool: 'edit', input: { ...input, jsonEdits: input.edits } });
+  }
   const root = call.workspaceRoot;
   const read = call.readText ?? readTextSafe;
   const filePath = str(input, 'filePath', 'file_path', 'path', 'notebook_path');
@@ -125,6 +130,10 @@ function editOperation(call: ToolCall, t: string, filePath: string | undefined, 
     let proposed: string | undefined;
     if (t === 'write') {
       proposed = str(input, 'content') ?? '';
+    } else if (Array.isArray(input.jsonEdits)) {
+      const result = applyJsonEdits(original ?? '', input.jsonEdits as JsonEdit[]);
+      note = result.errors.length ? result.errors.join(' ') : `Applied ${result.changed} structured JSON edit(s) by path or object ID.`;
+      proposed = result.text;
     } else if (t === 'edit' || t === 'multiedit') {
       const edits =
         t === 'multiedit' && Array.isArray(input.edits)

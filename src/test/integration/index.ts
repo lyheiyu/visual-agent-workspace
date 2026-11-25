@@ -21,6 +21,8 @@ import { commandItem, FakeCodexServer } from '../support/fakeCodex';
 import { CodexAppServerAdapter } from '../../adapters/codex/CodexAppServerAdapter';
 import { CodexRpcClient } from '../../adapters/codex/CodexRpcClient';
 import { getProfile } from '../../adapters/codex/profiles';
+import { executeJsonEdit } from '../../agents/opencode/jsonTool';
+import { mapToolCall } from '../../agents/toolMapping';
 
 type Case = [string, (api: VisualAgentApi) => Promise<void>];
 
@@ -1724,6 +1726,51 @@ const multiFileCases: Case[] = [
     },
   ],
 ];
+
+multiFileCases.push(['staged JSON combined diff: Edit Before Apply writes user version and rejects original tool', async ({ controller, controls, recorder }) => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'vaw-json-user-'));
+  const file = path.join(project, 'sample.json');
+  const before = '[{"id":"a","name":"old"}]';
+  fs.writeFileSync(file, before);
+  let toolError = '';
+  const adapter: any = { kind: 'streaming', id: 'local', simulated: false, displayName: 'JSON integration', boundary: 'approval', capabilities: {}, interrupt: async () => {},
+    run: async (_ctx: any, sink: any, signal: AbortSignal) => {
+      const context = { experimentalStaging: true, directory: project, sessionID: project, abort: signal, ask: async (request: any) => {
+        const op = sink.announce(mapToolCall({ tool: 'edit', input: { filePath: file }, workspaceRoot: project, unifiedDiff: request.metadata.diff }));
+        const decision = await sink.requestDecision(op);
+        if (decision.decision !== 'approved') throw new Error(decision.reason ?? 'Rejected');
+      } };
+      await executeJsonEdit({ filePath: file, action: 'stage', edits: [{ path: '/0/name', value: 'new' }] }, context);
+      await executeJsonEdit({ filePath: file, action: 'stage', edits: [{ path: '/0/persona', value: 'brave' }] }, context);
+      try { await executeJsonEdit({ filePath: file, action: 'apply' }, context); } catch (error) { toolError = String(error); }
+      await executeJsonEdit({ filePath: file, action: 'discard' }, context);
+      return { outcome: 'completed' };
+    } };
+  try {
+    const taskId = controller.start('Review staged JSON', adapter, project);
+    controls.selectTask(taskId);
+    const id = await waitUntil(() => controller.getSnapshot().awaitingApprovalFor, 'combined JSON approval');
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+    assert.ok(recorder.getOperation(id)?.associatedChangeId);
+    assert.ok(await controls.proposals.editBeforeApplying(id), 'staged proposal opens for editing');
+    const doc = await waitUntil(() => vscode.workspace.textDocuments.find((d) => d.uri.fsPath.includes(path.join('proposals', id))), 'editable staged JSON copy');
+    assert.equal(JSON.parse(doc.getText())[0].persona, 'brave');
+    assert.match(doc.getText(), /"name": "new"/);
+    const edit = new vscode.WorkspaceEdit();
+    edit.replace(doc.uri, new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length)), '[{"id":"a","name":"user","persona":"brave"}]');
+    assert.ok(await vscode.workspace.applyEdit(edit));
+    await controls.proposals.applyEditedVersion(id);
+    await controller.whenIdle();
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))[0].name, 'user');
+    assert.match(toolError, /user|applied|reject/i);
+  } finally {
+    if (controller.isActive) { controller.stop(); await controller.whenIdle(); }
+    await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    fs.unlinkSync(file);
+    // VS Code can retain a directory watcher until host shutdown. Keep the
+    // empty disposable directory rather than failing validated behavior on EBUSY.
+  }
+}]);
 
 export async function run(): Promise<void> {
   const ext = vscode.extensions.all.find((e) => e.packageJSON?.name === 'visual-agent-workspace');

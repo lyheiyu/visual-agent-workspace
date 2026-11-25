@@ -173,6 +173,28 @@ export class EventRecorder {
     this.commit({ kind: 'task', task: clone(task) });
   }
 
+  recordExecution(taskId: string, kind: string, data: unknown): void {
+    const task = this.requireTask(taskId);
+    const events = task.executionEvents ??= [];
+    if (events.length >= 10000) { task.droppedExecutionEvents = (task.droppedExecutionEvents ?? 0) + 1; }
+    else events.push({ timestamp: this.now(), kind, data: JSON.parse(JSON.stringify(data ?? null, (key, value) => {
+      if (typeof value !== 'string') return value;
+      if (/^(authorization|password|passwd|api[_-]?key|access[_-]?token|secret)$/i.test(key)) return '[REDACTED]';
+      return sanitize(value, this.maxFieldChars);
+    })) });
+    this.commit({ kind: 'task', task: clone(task) });
+  }
+
+  executionExport(taskId: string): unknown {
+    const task = this.requireTask(taskId);
+    const history = this.exportHistory();
+    const operations = history.operations.filter((op) => op.taskId === taskId);
+    const changeIds = new Set(operations.flatMap((op) => [op.associatedChangeId, ...(op.associatedChangeIds ?? [])]));
+    return { schemaVersion: 1, exportedAt: this.now(), task: clone(task), operations, changes: history.changes.filter((c) => changeIds.has(c.changeId)),
+      limits: { events: 10000, fieldCharacters: this.maxFieldChars, truncation: 'Oversized strings have explicit truncation markers; redaction is best-effort' },
+      coverage: { source: 'Observed runtime events and recorded controller decisions; not reconstructed', nativeHistoryBeforeCapture: 'Unavailable unless previously recorded', tokenUsage: 'Provider-reported usage events only; absence means unavailable', reasoning: 'Not recorded', secrets: 'Redacted using existing recorder policy', droppedEvents: task.droppedExecutionEvents ?? 0, elapsedMs: task.finishedAt ? Date.parse(task.finishedAt) - Date.parse(task.startedAt) : null, elapsedStatus: task.finishedAt ? 'finished' : 'session still open' } };
+  }
+
   setLaunch(taskId: string, launch: NonNullable<TaskRecord['launch']>): void {
     const task = this.requireTask(taskId);
     task.launch = clone(launch);

@@ -6,6 +6,8 @@ demo-workspace/**/__pycache__/
 .vscode-test/
 .vscode/visual-agent.local.code-workspace
 artifacts/
+scripts/verify-json-stage-real.js
+scripts/verify-json-tool-real.js
 .env
 .env.*
 !.env.example

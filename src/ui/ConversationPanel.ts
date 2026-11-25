@@ -141,6 +141,9 @@ export class ConversationPanel implements vscode.Disposable {
       if (m.type === 'ready') {
         if (typeof m.taskId === 'string' && this.recorder.getTask(m.taskId) && !this.taskId) this.taskId = m.taskId;
         this.post();
+      } else if (m.type === 'exportExecution' && this.taskId && m.taskId === this.taskId) {
+        const uri = await vscode.window.showSaveDialog({ defaultUri: vscode.Uri.file('execution-' + this.taskId + '.json'), filters: { JSON: ['json'] } });
+        if (uri) await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(JSON.stringify(this.recorder.executionExport(this.taskId), null, 2)));
       } else if (m.type === 'select' && typeof m.taskId === 'string' && this.recorder.getTask(m.taskId)) {
         this.taskId = m.taskId;
         this.controls.selectTask(m.taskId);

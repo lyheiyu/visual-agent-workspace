@@ -8,6 +8,7 @@ import * as fs from 'node:fs';
 import { localWorkflowPrompt, LocalWorkflow } from './localWorkflow';
 import { estimateTokens } from '../../analysis/estimateTokens';
 import { scriptChangeRisks, localDependencyIssues } from '../../analysis/codingValidation';
+import { validateJsonCandidate } from '../../analysis/jsonEditing';
 import { applyUnifiedDiff } from '../../review/unifiedDiff';
 
 export interface OpenCodeAdapterOptions {
@@ -108,6 +109,10 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
         ...[...this.validationErrors].flatMap(([file, errors]) => errors.map((error) => '- Validation: ' + file + ': ' + error)),
         ...[...this.failedTests].map((command) => '- Failing test: ' + command),
       ].join('\n') });
+    }
+    if (this.scriptBaselines.size) {
+      const id = this.sink!.announce({ operationType: 'Analyze', description: 'Task requirements need verification' });
+      this.sink!.complete(id, { outcome: 'Completed', resultSummary: 'File changes and syntax checks alone do not verify that all requested content or behavior was implemented. Compare each original requirement with the actual resulting files and relevant test results; report any requirement without evidence as unverified.' });
     }
     this.busy = false;
     this.sink!.setAwaitingInput?.(true);
@@ -252,6 +257,9 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const eventSession = p.sessionID ?? p.info?.sessionID ?? p.part?.sessionID;
     if (eventSession && this.sessionId && eventSession !== this.sessionId) {
       return;
+    }
+    if (this.sessionId && eventSession === this.sessionId && ev.type !== 'message.part.delta' && p.part?.type !== 'reasoning') {
+      sink.recordExecution?.(ev.type, p);
     }
     switch (ev.type) {
       case 'todo.updated':
@@ -404,6 +412,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       this.sink?.setPreview?.({ tool: String(part.tool), filePath: typeof input.filePath === 'string' ? relPath(this.root, input.filePath) : undefined, text });
       return;
     }
+    if (part.tool === 'json_edit' && (input.action === 'apply' || !input.action || input.action === 'edit') && state.status === 'running' && !this.announced.has(key)) return;
     if (!this.announced.has(key) && (state.status === 'running' || state.status === 'completed' || state.status === 'error') && (Object.keys(input).length || state.status === 'error')) {
       this.flushTexts();
       this.announced.add(key);
@@ -490,9 +499,12 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       opId = this.applier!.operationId(key)!;
     }
     const reply = async (r: 'once' | 'reject', message?: string) => {
+      sink.recordExecution?.('permission.reply.requested', { sessionID: this.sessionId, permissionID: req.id, reply: r, message });
       try {
         await this.conn?.request('POST', `/permission/${req.id}/reply`, message ? { reply: r, message } : { reply: r });
+        sink.recordExecution?.('permission.reply.confirmed', { sessionID: this.sessionId, permissionID: req.id, reply: r });
       } catch (err) {
+        sink.recordExecution?.('permission.reply.failed', { sessionID: this.sessionId, permissionID: req.id, error: String(err) });
         throw new Error(`Permission reply could not be confirmed; check actual files before retrying: ${(err as Error).message}`);
       }
     };
@@ -521,9 +533,10 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const before = req.permission === 'edit' ? (this.options.readText ?? readTextSafe)(path.resolve(this.root, file)) : undefined;
     const after = typeof md.diff === 'string' ? applyUnifiedDiff(before ?? '', md.diff) : undefined;
     const risks = after !== undefined ? scriptChangeRisks(file, before ?? '', after) : [];
-    if (risks.some((risk) => risk.startsWith('New syntax error:'))) {
+    if (after !== undefined && /\.json$/i.test(file)) risks.push(...validateJsonCandidate(file, before ?? '', after));
+    if (risks.some((risk) => risk.startsWith('New syntax error:') || risk.startsWith('New JSON is invalid') || risk.startsWith('Original JSON is invalid') || risk.includes('removed unexpectedly') || risk.includes('lost ') || risk.includes('duplicate object IDs'))) {
       sink.autoDecide(opId, 'rejected', risks.join('\n'));
-      return reply('reject', 'Correct these new syntax errors before proposing again:\n' + risks.join('\n'));
+      return reply('reject', 'The proposed file failed deterministic validation. Correct these issues and resubmit a focused edit:\n' + risks.join('\n'));
     }
     if (!this.exportChangeRequested && /preserv[\s\S]{0,120}(?:exports|public interface)/i.test(this.originalTask) && risks.some((risk) => risk.startsWith('Removed public export:'))) {
       sink.autoDecide(opId, 'rejected', risks.join('\n'));
