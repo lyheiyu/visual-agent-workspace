@@ -156,6 +156,8 @@ export interface OperationSink {
   recordExecution?(kind: string, data: unknown): void;
   /** Record an operation the agent announced. Status: Proposed, enforcement: none. */
   announce(op: AnnouncedOperation): string;
+  /** Attach the runtime's real diff to an announced operation that has none yet (no-op otherwise). */
+  attachChanges?(operationId: string, op: AnnouncedOperation): void;
   /** The operation is now known to be executing. `note` explains why we know. */
   markRunning(operationId: string, note?: string): void;
   /** Terminal update. Ignored (and logged) if the operation is already final. */

@@ -76,6 +76,10 @@ export type OperationPatch = Partial<
     | 'description'
     | 'requiresApproval'
     | 'enforcement'
+    | 'associatedChangeId'
+    | 'associatedChangeIds'
+    | 'changedRanges'
+    | 'affectedFunctions'
   >
 > & { command?: Partial<CommandExecution> };
 

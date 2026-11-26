@@ -11,6 +11,7 @@ import { scriptChangeRisks, localDependencyIssues } from '../../analysis/codingV
 import { validateJsonCandidate } from '../../analysis/jsonEditing';
 import { expectsStopAfterRejection, nativeRequirements, TaskProgress } from '../taskProgress';
 import { contextCapsule, contextOccupancy, requestBudget } from '../contextManagement';
+import { classifyFailure, editStateCheck, failureExcerpt, RetryTracker, skippedWork } from '../toolFailures';
 import { applyUnifiedDiff } from '../../review/unifiedDiff';
 
 export interface OpenCodeAdapterOptions {
@@ -63,7 +64,15 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   private readonly partProgress = new Map<string, { phase: 'thinking' | 'answering'; characters: number }>();
   private turnStartedAt = 0;
   private readonly pendingTodos = new Map<string, string>();
-  private readonly toolOutcomes = new Map<string, { status: string; tool: string; target?: string; invalidArguments?: boolean }>();
+  private readonly toolOutcomes = new Map<string, { status: string; tool: string; target?: string; invalidArguments?: boolean; advice?: string }>();
+  /** Execution evidence for loop detection and skipped-work checks (deterministic; no model calls). */
+  private readonly retry = new RetryTracker();
+  private readonly commandRuns: Array<{ command: string; ok: boolean; seq: number }> = [];
+  private readonly changedFiles = new Set<string>();
+  private toolSeq = 0;
+  private lastChangeSeq?: number;
+  private lastReply = '';
+  private loopCorrected = false;
   private readonly finishedToolCalls = new Set<string>();
   private readonly failedAttempts = new Map<string, number>();
   private originalTask = '';
@@ -114,17 +123,23 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const expectedRejections = [...this.toolOutcomes].filter(([signature, entry]) => this.currentToolSignatures.has(signature) && entry.status === 'expected-rejection').length;
     const cancelled = [...this.toolOutcomes.values()].filter((entry) => entry.status === 'cancelled').length;
     const hasFailure = unresolved.length + this.validationErrors.size + this.failedTests.size;
-    const state: TaskProgress['state'] = hasFailure || blocked.length || this.requirements.some(r => r.state === 'blocked') ? 'blocked' : this.requirements.some(r => r.state === 'pending') ? 'pending' : this.requirements.some(r => r.state === 'unverified') ? 'unverified' : pending.length ? 'pending' : expectedRejections || this.requirements.length ? 'completed' : 'unverified';
+    // Required work without execution evidence, and change claims without a recorded change.
+    const skipped = skippedWork({ instructions: [this.originalTask, ...this.userInstructions], commands: this.commandRuns, lastChangeSeq: this.lastChangeSeq,
+      changedFiles: this.changedFiles, exists: (file) => fs.existsSync(path.resolve(this.root, file)), reply: this.lastReply });
+    if (skipped.length) this.sink!.recordExecution?.('task.evidence-gaps', { gaps: skipped, source: 'recorded tool results and file state; model claims are not evidence' });
+    const derivedState: TaskProgress['state'] = hasFailure || blocked.length || this.requirements.some(r => r.state === 'blocked') ? 'blocked' : this.requirements.some(r => r.state === 'pending') ? 'pending' : this.requirements.some(r => r.state === 'unverified') ? 'unverified' : pending.length ? 'pending' : expectedRejections || this.requirements.length ? 'completed' : 'unverified';
+    const state: TaskProgress['state'] = derivedState === 'completed' && skipped.length ? 'unverified' : derivedState;
     this.sink!.reportTaskProgress?.({ state, originalRequest: this.originalTask, requirements: this.requirements,
       expectedRejections, cancelled, unresolvedFailures: hasFailure,
       note: expectedRejections ? 'The user-requested stop after rejection was followed. Other requirements retain their recorded status.' : 'Execution status is separate from task progress. Native todo completion is model-reported; semantic correctness is not independently verified.' });
     this.sink!.recordExecution?.('task.progress', { state, requirements: this.requirements, expectedRejections, cancelled, unresolvedFailures: hasFailure });
-    if (pending.length || unresolved.length || blocked.length || this.validationErrors.size || this.failedTests.size) {
+    if (pending.length || unresolved.length || blocked.length || this.validationErrors.size || this.failedTests.size || skipped.length) {
       const id = this.sink!.announce({ operationType: 'Analyze', description: 'Local task has unresolved work' });
       this.sink!.complete(id, { outcome: 'Failed', resultSummary: [
         'Task completion is unverified. Tool errors and pending checklist items need review.',
         ...pending.map((text) => '- Pending: ' + text),
-        ...unresolved.map((entry) => '- Unresolved tool failure: ' + entry.tool),
+        ...unresolved.map((entry) => `- Unresolved tool failure: ${entry.tool}${entry.target ? ' ' + relPath(this.root, entry.target) : ''}${entry.advice ? ' — ' + entry.advice : ''}`),
+        ...skipped.map((gap) => '- No evidence: ' + gap),
         ...blocked.map((entry) => '- Blocked by user rejection: ' + entry.tool),
         ...[...this.validationErrors].flatMap(([file, errors]) => errors.map((error) => '- Validation: ' + file + ': ' + error)),
         ...[...this.failedTests].map((command) => '- Failing test: ' + command),
@@ -214,6 +229,8 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     }
     this.correctionRequested = false;
     this.userRejected = false;
+    this.loopCorrected = false;
+    this.retry.clear(); // a new user instruction is a state change
     this.stopAfterRejection = expectsStopAfterRejection(text);
     this.allowCorrection = !/\b(?:do not (?:change|edit)|read.only|only explain|explain only)\b|不要修改|仅解释|只读/i.test(text);
     this.exportChangeRequested = /\b(?:rename|remove|replace|change)\s+(?:the\s+)?(?:public\s+)?(?:exports?|interface)\b|(?:删除|重命名|变更|修改)(?:公开)?(?:导出|接口)/i.test(text);
@@ -250,7 +267,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       contextCapsule({ original: this.originalTask, current: text, instructions: this.userInstructions.slice(-6),
         progress: this.requirements.map(r => `[${r.state}] ${r.text}`),
         decisions: this.contextDecisions.slice(-6),
-        evidence: [...this.toolOutcomes.values()].slice(-8).map(e => `${e.tool}: ${e.status}${e.target ? ' ' + relPath(this.root, e.target) : ''}`),
+        evidence: [...this.toolOutcomes.values()].slice(-8).map(e => `${e.tool}: ${e.status}${e.target ? ' ' + relPath(this.root, e.target) : ''}${e.status === 'error' && e.advice ? ' — ' + e.advice.slice(0, 240) : ''}`),
       }, Math.min(2500, Math.floor(contextLimit / 5)));
     const mentionedFiles = [...new Set((this.originalTask + '\n' + text).match(/[\w./\\-]+\.(?:[cm]?[jt]sx?|py|md|json)\b/g) ?? [])].slice(0, 12);
     const hints = mentionedFiles.filter((file) => insideWorkspace(this.root, file) && !isSensitive(this.root, file)).map((file) => {
@@ -265,6 +282,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     }
     this.steps.clear();
     this.failedAttempts.clear();
+    this.lastReply = '';
     this.busy = true;
     this.turnStartedAt = Date.now();
     this.currentToolSignatures.clear();
@@ -441,15 +459,18 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       if (successful && this.toolOutcomes.get(signature)?.status === 'error') {
         this.sink!.recordExecution?.('tool.recovered', { callID: key, tool: part.tool, signature, evidence: 'The same tool and arguments succeeded after an earlier recorded failure.' });
       }
+      // Exact repeats keep the established rule below (stop after three, user decides); varied-argument loops get one correction.
+      const identicalStop = state.status === 'error' && (this.failedAttempts.get(signature) ?? 0) + 1 >= 3;
+      const failureAdvice = this.trackOutcome(String(part.tool), input, state, target, successful, !!disposition, identicalStop);
       this.sink!.recordExecution?.('tool.disposition', { callID: key, tool: part.tool,
         executionStatus: state.status, disposition: disposition ?? (successful ? 'succeeded' : 'recoverable-error'),
         note: successful || disposition ? 'Recorded tool outcome; task progress is evaluated separately.' : 'Recovery is possible; if not resolved, this remains a failure at turn end.' });
       this.toolOutcomes.set(signature, { status: disposition ?? (successful ? 'completed' : 'error'), tool: String(part.tool), target,
-        invalidArguments: state.status === 'error' && /invalid arguments|SchemaError|expected schema/i.test(String(state.error ?? '')) });
+        invalidArguments: state.status === 'error' && /invalid arguments|SchemaError|expected schema/i.test(String(state.error ?? '')), advice: failureAdvice });
       if (state.status === 'error' && !disposition) {
         const count = (this.failedAttempts.get(signature) ?? 0) + 1;
         this.failedAttempts.set(signature, count);
-        if (count >= 3 && !this.stoppingForLimit) {
+        if (count >= 3 && !this.stoppingForLimit && !this.correctionPending) {
           this.stoppingForLimit = true;
           const message = 'The same tool action failed three times. Inspect its arguments and results before continuing the saved session.';
           const id = this.sink!.announce({ operationType: 'Analyze', description: 'Repeated unsuccessful local action' });
@@ -510,7 +531,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
         key,
         completion: {
           outcome: isShell && exit !== undefined && exit !== 0 ? 'Failed' : 'Completed',
-          resultSummary: isShell ? `Exit code ${exit ?? 'unknown'}.` : String(state.title ?? 'Completed'),
+          resultSummary: isShell ? `Exit code ${exit ?? 'unknown'}.${exit ? ' ' + failureExcerpt(String(md.output ?? state.output ?? '')) : ''}`.trim() : String(state.title ?? 'Completed'),
           command: isShell ? { exitCode: exit, stdout: String(md.output ?? state.output ?? ''), outputCombined: true, finishedAt: new Date().toISOString() } : undefined,
         },
       });
@@ -560,6 +581,10 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       this.announced.add(key);
       this.applier!.apply({ type: 'operation.announced', key, op });
       opId = this.applier!.operationId(key)!;
+    } else if (req.permission === 'edit' && typeof md.diff === 'string' && md.filepath) {
+      // Announced earlier from the raw arguments, whose exact text may not match (OpenCode matches more
+      // leniently). Its permission request carries the real diff: make it reviewable before approval.
+      sink.attachChanges?.(opId, mapToolCall({ tool: 'edit', input: { filePath: md.filepath }, workspaceRoot: this.root, externalId: key, unifiedDiff: md.diff }));
     }
     const reply = async (r: 'once' | 'reject', message?: string) => {
       if (r === 'reject' && !this.deniedTools.has(key)) this.deniedTools.set(key, this.stopAfterRejection ? 'expected-rejection' : 'blocked');
@@ -600,7 +625,10 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     if (after !== undefined && /\.json$/i.test(file)) risks.push(...validateJsonCandidate(file, before ?? '', after));
     if (risks.some((risk) => risk.startsWith('New syntax error:') || risk.startsWith('New JSON is invalid') || risk.startsWith('Original JSON is invalid') || risk.includes('removed unexpectedly') || risk.includes('lost ') || risk.includes('duplicate object IDs'))) {
       sink.autoDecide(opId, 'rejected', risks.join('\n'));
-      return reply('reject', 'The proposed file failed deterministic validation. Correct these issues and resubmit a focused edit:\n' + risks.join('\n'));
+      // Common local-model cause: escape sequences written literally instead of real line breaks.
+      const literalEscapes = ((after ?? '').match(/\\n/g) ?? []).length > (before?.match(/\\n/g) ?? []).length
+        ? '\nThe new text contains literal "\\n" character pairs where line breaks were intended. Send real line breaks in newString.' : '';
+      return reply('reject', 'The proposed file failed deterministic validation. Correct these issues and resubmit a focused edit:\n' + risks.join('\n') + literalEscapes);
     }
     if (!this.exportChangeRequested && /preserv[\s\S]{0,120}(?:exports|public interface)/i.test(this.originalTask) && risks.some((risk) => risk.startsWith('Removed public export:'))) {
       sink.autoDecide(opId, 'rejected', risks.join('\n'));
@@ -626,6 +654,53 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     return reply('reject', reason ?? (decision === 'cancelled' ? 'Task stopped.' : 'Rejected by the user.'));
   }
 
+  /** Classifies a finished tool call from its actual result; returns concise advice for a failure. */
+  private trackOutcome(tool: string, input: any, state: any, target: string | undefined, successful: boolean, decided: boolean, identicalStop = false): string | undefined {
+    const seq = ++this.toolSeq;
+    const shell = /^(bash|shell|powershell)$/i.test(tool);
+    const changes = /^(edit|write|multiedit|patch)$/i.test(tool);
+    if (shell && typeof input.command === 'string') this.commandRuns.push({ command: input.command.trim(), ok: successful, seq });
+    if (successful) {
+      this.retry.touch(target, changes);
+      this.retry.succeed(tool, target);
+      if (changes && target) { this.changedFiles.add(relPath(this.root, target)); this.lastChangeSeq = seq; }
+      return undefined;
+    }
+    if (decided) return undefined; // user rejection/cancellation is a decision, not a tool failure
+    const output = shell ? String(state.metadata?.output ?? state.output ?? '') : '';
+    const exit = typeof state.metadata?.exit === 'number' ? state.metadata.exit : undefined;
+    const failure = classifyFailure(`${state.error ?? ''}\n${output}`, exit);
+    const check = target && (failure.category === 'stale-match' || failure.category === 'no-op')
+      ? editStateCheck(target, input.oldString ?? input.old_string, input.newString ?? input.new_string) : undefined;
+    const advice = [failure.advice, check, shell ? failureExcerpt(output) : ''].filter(Boolean).join(' ');
+    const verdict = this.retry.fail(tool, failure.category, target);
+    const rel = target ? relPath(this.root, target) : undefined;
+    this.sink?.recordExecution?.('tool.failure', { tool, target: rel, category: failure.category, retry: failure.retry, attempt: verdict.attempt,
+      meaningfulRetry: verdict.meaningfulRetry, loop: verdict.loop, advice, source: 'deterministic classification of the actual tool result' });
+    if (verdict.loop && !identicalStop) this.interruptLoop(tool, rel, failure.category, verdict.attempt, advice);
+    return `${failure.category}: ${advice}`;
+  }
+
+  /** Same kind of failure on the same target with no state change in between: stop it, correct once, then stop. */
+  private interruptLoop(tool: string, target: string | undefined, category: string, attempts: number, advice: string): void {
+    if (this.stoppingForLimit || this.correctionPending) return;
+    const what = `${tool}${target ? ' on ' + target : ''}`;
+    const op = this.sink!.announce({ operationType: 'Analyze', description: `Repeated unsuccessful local action: ${category} (${what})` });
+    this.sink!.complete(op, { outcome: 'Failed', resultSummary: `${attempts} similar failures with no file change or re-read in between. ${advice}` });
+    if (!this.loopCorrected && this.allowCorrection) {
+      this.loopCorrected = true;
+      this.correctionPending = true;
+      this.retry.clear(); // after the correction, only a full new loop stops the task
+      void this.abortTurn()
+        .then(() => this.prompt(`A repeated failing action was stopped (${what}: ${attempts} similar failures with no change in between).\n${advice}\nDo not repeat that action. Continue the original task with a different approach. All edits still require approval.`))
+        .catch((error) => this.finish?.({ outcome: 'failed', message: String(error) }));
+      return;
+    }
+    this.stoppingForLimit = true;
+    const message = `Stopped: ${what} kept failing (${category}) after a correction. ${advice}`;
+    void this.abortTurn().finally(() => this.finish?.({ outcome: 'failed', message }));
+  }
+
   private flushTexts(): void {
     const sink = this.sink!;
     for (const [id, text] of this.texts) {
@@ -633,6 +708,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
         continue;
       }
       this.flushedTexts.add(id);
+      this.lastReply = text;
       const first = text.split(/\r?\n/).find((l) => l.trim()) ?? '';
       const op = sink.announce({ operationType: 'Analyze', description: `Local agent: ${first.length > 140 ? first.slice(0, 139) + '…' : first}`, externalId: id });
       sink.complete(op, { outcome: 'Completed', resultSummary: text, assistantMessage: true });

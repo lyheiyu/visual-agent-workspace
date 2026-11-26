@@ -21,6 +21,7 @@ import { AgentOperation, ProposedChangeContent, TaskStatus, TERMINAL_STATUSES } 
 import { Emitter } from '../util/emitter';
 import { describeCommand } from '../analysis/commandInfo';
 import { describeShellWrites, detectShellWrites, shellWriteBlockMessage } from '../analysis/shellWrites';
+import { classifyFailure, failureExcerpt, RetryTracker } from '../agents/toolFailures';
 
 /** Decides whether an operation must be approved by the user before it runs. */
 export type ApprovalPolicy = (request: OperationRequest) => boolean;
@@ -88,6 +89,34 @@ const MAX_INSTRUCTION_CHARS = 4000;
  * - approve()/reject() only succeed for operations actually pending.
  */
 export class AgentController {
+  /**
+   * Observation only: classifies failed Read/Edit/Execute/Test operations from their actual results
+   * and notes execution loops. Native recovery is untouched; the local adapter does its own (it can
+   * also steer the model). No model calls.
+   */
+  private observeOutcome(taskId: string, id: string, c: OperationCompletion): void {
+    const op = this.recorder.getOperation(id);
+    const provider = this.recorder.getTask(taskId)?.session?.provider;
+    if (!op || provider === 'local' || !['Read', 'Edit', 'Execute', 'Test'].includes(op.operationType)) return;
+    let tracker = this.retryTrackers.get(taskId);
+    if (!tracker) this.retryTrackers.set(taskId, tracker = new RetryTracker());
+    const kind = op.operationType === 'Test' ? 'Execute' : op.operationType;
+    if (c.outcome === 'Completed') {
+      tracker.touch(op.filePath, op.operationType === 'Edit');
+      tracker.succeed(kind, op.filePath);
+      return;
+    }
+    if (c.outcome !== 'Failed') return; // rejections/cancellations are user decisions
+    const output = c.command?.stdout ?? '';
+    const failure = classifyFailure(`${c.resultSummary ?? ''}\n${output}`, c.command?.exitCode);
+    const verdict = tracker.fail(kind, failure.category, op.filePath);
+    const excerpt = failureExcerpt(output);
+    this.recorder.recordExecution(taskId, 'tool.failure', { operationId: id, kind, target: op.filePath, category: failure.category, attempt: verdict.attempt,
+      meaningfulRetry: verdict.meaningfulRetry, loop: verdict.loop, advice: failure.advice, source: 'observed only; native recovery not altered' });
+    this.recorder.addNote(id, 'controller', `${failure.category}: ${failure.advice}${excerpt ? ' Output: ' + excerpt : ''}${verdict.loop
+      ? ` Repeated ${verdict.attempt}× without a file change or re-read in between (possible loop).` : verdict.meaningfulRetry ? ' Retried after a state change.' : ''}`);
+  }
+
   private readonly stateEmitter = new Emitter<ControllerSnapshot>();
   readonly onDidChangeState = this.stateEmitter.event;
   private readonly sessionEmitter = new Emitter<SessionEvent>();
@@ -98,6 +127,8 @@ export class AgentController {
   readonly onDidProposeChange = this.changeEmitter.event;
 
   private adapter: AnyAgentAdapter;
+  /** Per-task retry/loop observation for runtimes that own their recovery (Codex, Claude Code). */
+  private readonly retryTrackers = new Map<string, RetryTracker>();
   private taskId: string | undefined;
   private taskStatus: TaskStatus | 'Idle' = 'Idle';
   private paused = false;
@@ -590,6 +621,20 @@ export class AgentController {
         return op.operationId;
       },
 
+      attachChanges: (id, a) => {
+        // The runtime supplied the real diff after the operation was announced without one.
+        const op = this.recorder.getOperation(id);
+        if (!op || !isOpen(id) || op.associatedChangeId || !a.changes?.length) return;
+        const changeIds = a.changes.map(() => `chg-${randomUUID()}`);
+        this.recorder.updateOperation(id, { associatedChangeId: changeIds[0], associatedChangeIds: changeIds, changedRanges: a.changedRanges, affectedFunctions: a.affectedFunctions,
+          functionName: op.functionName ?? a.functionName, lineNumber: op.lineNumber ?? a.lineNumber }, { actor: 'agent', note: 'Diff supplied by the agent runtime with its permission request' });
+        a.changes.forEach((c, i) => {
+          this.recorder.recordChange({ changeId: changeIds[i], taskId: ctx.taskId, operationId: id, filePath: c.filePath, functionName: c.functionName, rationale: a.rationale });
+          this.changeEmitter.fire({ changeId: changeIds[i], taskId: ctx.taskId, operationId: id, filePath: c.filePath, functionName: c.functionName, unifiedDiff: c.unifiedDiff, changeKind: c.changeKind, rationale: a.rationale });
+        });
+        this.emitState();
+      },
+
       markRunning: (id, note) => {
         const op = this.recorder.getOperation(id);
         if (!op || op.status !== 'Proposed') {
@@ -641,6 +686,7 @@ export class AgentController {
           },
           { actor: 'agent', note: c.note },
         );
+        this.observeOutcome(ctx.taskId, id, c);
         if (this.currentOperationId === id) {
           this.currentOperationId = undefined;
         }

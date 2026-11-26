@@ -196,6 +196,53 @@ test('three identical failed actions stop execution while preserving the native 
   assert.ok(r.getOperations(id).some((op) => op.description === 'Repeated unsuccessful local action'));
 });
 
+test('a varied-argument failure loop gets one evidence-based correction, then stops', async () => {
+  const fake = new FakeOpenCode();
+  const miss = 'Could not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings.';
+  fake.turns = [
+    async (s) => { s.assistant(); for (let i = 0; i < 3; i++) s.tool('miss-' + i, 'edit', 'error', { filePath: 'math.js', oldString: 'variant ' + i, newString: 'fixed' }, { error: miss }); },
+    async (s) => { s.assistant('msg_a2'); s.tool('miss-again', 'edit', 'error', { filePath: 'math.js', oldString: 'variant 9', newString: 'fixed' }, { error: miss }); },
+  ];
+  const r = new EventRecorder();
+  const c = controller(r);
+  const id = c.start('Fix the utility', adapter(fake), root);
+  await c.whenIdle();
+  const prompts = fake.requests.filter((q) => q.route.endsWith('/prompt_async'));
+  assert.equal(prompts.length, 2, 'exactly one correction turn, no further model turns');
+  assert.match(prompts[1].body.parts[0].text, /repeated failing action was stopped[\s\S]*not in the current file[\s\S]*Current state: the file does not exist/);
+  assert.equal(r.getTask(id)?.status, 'Failed');
+  assert.equal(r.getOperations(id).filter((op) => op.description.startsWith('Repeated unsuccessful local action: stale-match')).length, 2);
+  const failures = (r.getTask(id)?.executionEvents ?? []).filter((e) => e.kind === 'tool.failure').map((e) => e.data as { category: string; attempt: number });
+  // Loop at the 2nd unread miss; counts reset by the correction; a full new loop then stops the task.
+  assert.deepEqual(failures.map((f) => `${f.category}#${f.attempt}`), ['stale-match#1', 'stale-match#2', 'stale-match#1', 'stale-match#2']);
+});
+
+test('an edit announced without a diff becomes reviewable from the runtime permission diff before approval', async () => {
+  const fake = new FakeOpenCode();
+  let reply = '';
+  fake.turns = [async (s) => {
+    s.assistant();
+    // Literal "\n" in oldString: the exact-text rebuild cannot match; OpenCode's matcher can.
+    s.tool('lenient', 'edit', 'running', { filePath: 'notes.md', oldString: 'a\\nb', newString: 'c' });
+    reply = await s.permission('perm-lenient', 'edit', 'lenient', { filepath: path.join(root, 'notes.md'), diff: '--- a/notes.md\n+++ b/notes.md\n@@ -0,0 +1,1 @@\n+c\n' });
+    s.tool('lenient', 'edit', 'completed', { filePath: 'notes.md', oldString: 'a\\nb', newString: 'c' }, { title: 'notes.md' });
+    s.idle();
+  }];
+  const r = new EventRecorder();
+  const c = controller(r);
+  const id = c.start('Update notes', adapter(fake), root);
+  while (!c.getSnapshot().awaitingApprovalFor) await new Promise((resolve) => setTimeout(resolve, 5));
+  const op = r.getOperation(c.getSnapshot().awaitingApprovalFor!)!;
+  assert.ok(op.associatedChangeId, 'the pending approval has a diff to review');
+  assert.equal(r.getChange(op.associatedChangeId!)?.filePath, 'notes.md');
+  c.approve(op.operationId);
+  await ready(c);
+  await c.endSession();
+  await c.whenIdle();
+  assert.equal(reply, 'once');
+  assert.equal(r.getOperations(id).filter((o) => o.operationType === 'Edit').length, 1, 'no duplicate operation');
+});
+
 test('a completion message cannot hide pending todos and failed tool results', async () => {
   const fake = new FakeOpenCode();
   fake.turns = [async (s) => {
