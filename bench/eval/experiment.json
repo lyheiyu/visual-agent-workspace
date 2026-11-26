@@ -1,0 +1,15 @@
+{
+  "description": "Native OpenCode vs. Visual Agent Workspace on identical OpenCode runtime, models, prompts, permissions and budgets.",
+  "models": ["qwen3:8b", "gpt-oss:20b", "qwen3.8:27b"],
+  "repeats": 3,
+  "seed": 20261126,
+  "ollamaBaseUrl": "http://127.0.0.1:11434",
+  "budget": {
+    "wallClockMs": 300000,
+    "contextLimit": 32768,
+    "outputLimit": 8192
+  },
+  "vaw": {
+    "completionCorrection": true
+  }
+}

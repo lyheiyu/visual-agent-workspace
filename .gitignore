@@ -16,3 +16,6 @@ scripts/verify-json-tool-real.js
 *.p12
 *.pfx
 *.log
+
+# Evaluation outputs (raw execution records; preserved locally, not committed)
+bench/results/
