@@ -11,10 +11,13 @@ import { scriptChangeRisks, localDependencyIssues } from '../../analysis/codingV
 import { validateJsonCandidate } from '../../analysis/jsonEditing';
 import { expectsStopAfterRejection, nativeRequirements, TaskProgress } from '../taskProgress';
 import { contextCapsule, contextOccupancy, requestBudget } from '../contextManagement';
-import { classifyFailure, editStateCheck, failureExcerpt, RetryTracker, skippedWork } from '../toolFailures';
+import { classifyFailure, editStateCheck, failureExcerpt, RetryTracker } from '../toolFailures';
+import { correctionItems, verificationReport, verifyCompletion } from '../completionVerification';
 import { applyUnifiedDiff } from '../../review/unifiedDiff';
 
 export interface OpenCodeAdapterOptions {
+  /** Send one correction when a completion claim lacks evidence for explicit requirements (default true). Verification is always recorded. */
+  completionCorrection?: boolean;
   initialRequirements?: TaskProgress['requirements'];
   originalRequirements?: string;
   /** Set when this session starts from a reconstructed summary (the prompt already contains it): recorded as reconstructed. */
@@ -67,10 +70,10 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   private readonly toolOutcomes = new Map<string, { status: string; tool: string; target?: string; invalidArguments?: boolean; advice?: string }>();
   /** Execution evidence for loop detection and skipped-work checks (deterministic; no model calls). */
   private readonly retry = new RetryTracker();
-  private readonly commandRuns: Array<{ command: string; ok: boolean; seq: number }> = [];
+  private readonly commandRuns: Array<{ command: string; ok: boolean; seq: number; exitCode?: number; rejected?: boolean }> = [];
+  private readonly changeLog: Array<{ file: string; seq: number }> = [];
   private readonly changedFiles = new Set<string>();
   private toolSeq = 0;
-  private lastChangeSeq?: number;
   private lastReply = '';
   private loopCorrected = false;
   private readonly finishedToolCalls = new Set<string>();
@@ -123,10 +126,24 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const expectedRejections = [...this.toolOutcomes].filter(([signature, entry]) => this.currentToolSignatures.has(signature) && entry.status === 'expected-rejection').length;
     const cancelled = [...this.toolOutcomes.values()].filter((entry) => entry.status === 'cancelled').length;
     const hasFailure = unresolved.length + this.validationErrors.size + this.failedTests.size;
-    // Required work without execution evidence, and change claims without a recorded change.
-    const skipped = skippedWork({ instructions: [this.originalTask, ...this.userInstructions], commands: this.commandRuns, lastChangeSeq: this.lastChangeSeq,
-      changedFiles: this.changedFiles, exists: (file) => fs.existsSync(path.resolve(this.root, file)), reply: this.lastReply });
-    if (skipped.length) this.sink!.recordExecution?.('task.evidence-gaps', { gaps: skipped, source: 'recorded tool results and file state; model claims are not evidence' });
+    // Requirements from the user's instructions, checked against recorded execution evidence.
+    const verification = verifyCompletion({ instructions: [this.originalTask, ...this.userInstructions], commands: this.commandRuns, changes: this.changeLog,
+      exists: (file) => fs.existsSync(path.resolve(this.root, file)), readText: (file) => (this.options.readText ?? readTextSafe)(path.resolve(this.root, file)), reply: this.lastReply });
+    this.sink!.recordExecution?.('task.verification', { ...verification, source: 'recorded tool results and file state; model claims are not evidence' });
+    const correction = correctionItems(verification);
+    if (correction.length && this.options.completionCorrection !== false && !this.correctionRequested && !this.userRejected && this.allowCorrection) {
+      // The reply claims completion but explicit requirements lack evidence: one bounded correction.
+      this.correctionRequested = true;
+      this.correctionPending = true;
+      const op = this.sink!.announce({ operationType: 'Analyze', description: 'Completion claim lacks evidence' });
+      this.sink!.complete(op, { outcome: 'Failed', resultSummary: correction.map((item) => '- ' + item).join('\n') });
+      void this.prompt('Your reply reports completion, but the recorded execution does not support it:\n' + correction.map((item) => '- ' + item).join('\n') +
+        '\nComplete the missing work and run the requested commands after your last edit. If something cannot be done, say so explicitly instead of reporting completion. All edits still require approval.')
+        .catch((error) => this.finish?.({ outcome: 'failed', message: String(error) }));
+      return;
+    }
+    // Rejected commands are user decisions, already reflected by the rejection handling.
+    const skipped = verificationReport({ ...verification, requirements: verification.requirements.filter((r) => !(r.kind === 'command' && r.status === 'blocked')) });
     const derivedState: TaskProgress['state'] = hasFailure || blocked.length || this.requirements.some(r => r.state === 'blocked') ? 'blocked' : this.requirements.some(r => r.state === 'pending') ? 'pending' : this.requirements.some(r => r.state === 'unverified') ? 'unverified' : pending.length ? 'pending' : expectedRejections || this.requirements.length ? 'completed' : 'unverified';
     const state: TaskProgress['state'] = derivedState === 'completed' && skipped.length ? 'unverified' : derivedState;
     this.sink!.reportTaskProgress?.({ state, originalRequest: this.originalTask, requirements: this.requirements,
@@ -139,13 +156,13 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
         'Task completion is unverified. Tool errors and pending checklist items need review.',
         ...pending.map((text) => '- Pending: ' + text),
         ...unresolved.map((entry) => `- Unresolved tool failure: ${entry.tool}${entry.target ? ' ' + relPath(this.root, entry.target) : ''}${entry.advice ? ' — ' + entry.advice : ''}`),
-        ...skipped.map((gap) => '- No evidence: ' + gap),
+        ...skipped.map((gap) => '- ' + gap),
         ...blocked.map((entry) => '- Blocked by user rejection: ' + entry.tool),
         ...[...this.validationErrors].flatMap(([file, errors]) => errors.map((error) => '- Validation: ' + file + ': ' + error)),
         ...[...this.failedTests].map((command) => '- Failing test: ' + command),
       ].join('\n') });
     }
-    if (this.scriptBaselines.size) {
+    if (this.scriptBaselines.size && !verification.requirements.length) {
       const id = this.sink!.announce({ operationType: 'Analyze', description: 'Task requirements need verification' });
       this.sink!.complete(id, { outcome: 'Completed', resultSummary: 'File changes and syntax checks alone do not verify that all requested content or behavior was implemented. Compare each original requirement with the actual resulting files and relevant test results; report any requirement without evidence as unverified.' });
     }
@@ -659,11 +676,12 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const seq = ++this.toolSeq;
     const shell = /^(bash|shell|powershell)$/i.test(tool);
     const changes = /^(edit|write|multiedit|patch)$/i.test(tool);
-    if (shell && typeof input.command === 'string') this.commandRuns.push({ command: input.command.trim(), ok: successful, seq });
+    const exitCode = typeof state.metadata?.exit === 'number' ? state.metadata.exit : undefined;
+    if (shell && typeof input.command === 'string') this.commandRuns.push({ command: input.command.trim(), ok: successful, seq, exitCode, rejected: decided });
     if (successful) {
       this.retry.touch(target, changes);
       this.retry.succeed(tool, target);
-      if (changes && target) { this.changedFiles.add(relPath(this.root, target)); this.lastChangeSeq = seq; }
+      if (changes && target) { this.changedFiles.add(relPath(this.root, target)); this.changeLog.push({ file: relPath(this.root, target), seq }); }
       return undefined;
     }
     if (decided) return undefined; // user rejection/cancellation is a decision, not a tool failure

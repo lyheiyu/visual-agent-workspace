@@ -243,6 +243,38 @@ test('an edit announced without a diff becomes reviewable from the runtime permi
   assert.equal(r.getOperations(id).filter((o) => o.operationType === 'Edit').length, 1, 'no duplicate operation');
 });
 
+test('a completion claim without the requested test run gets one evidence-based correction', async () => {
+  const fake = new FakeOpenCode();
+  fake.turns = [
+    async (s) => { s.assistant(); s.text('t1', 'Done. All tests pass.'); s.idle(); },
+    async (s) => { s.assistant('msg_a2'); s.text('t2', 'I could not run the tests in this environment; the task is not verified.'); s.idle(); },
+  ];
+  const r = new EventRecorder();
+  const c = controller(r);
+  const id = c.start('Check the project and run `node test.js`.', adapter(fake), root);
+  await ready(c);
+  const prompts = fake.requests.filter((q) => q.route.endsWith('/prompt_async'));
+  assert.equal(prompts.length, 2, 'exactly one correction');
+  assert.match(prompts[1].body.parts[0].text, /does not support it[\s\S]*Run node test\.js: Never run[\s\S]*Claims tests pass, but no test run was recorded/);
+  assert.ok(r.getOperations(id).some((op) => op.description === 'Completion claim lacks evidence'));
+  assert.notEqual(r.getTask(id)?.progress?.state, 'completed');
+  await c.endSession(); await c.whenIdle();
+});
+
+test('with completion correction disabled, gaps are recorded but no correction turn is sent', async () => {
+  const fake = new FakeOpenCode();
+  fake.turns = [async (s) => { s.assistant(); s.text('t1', 'Done. All tests pass.'); s.idle(); }];
+  const r = new EventRecorder();
+  const c = controller(r);
+  const a = new OpenCodeAdapter({ completionCorrection: false, connector: async () => fake, launch: { executable: 'fixture', homeDir: root, ollamaBaseUrl: 'http://127.0.0.1:11434', model: 'qwen3:8b', contextLimit: 8192, outputLimit: 2048, profile: 'approved-write' } });
+  const id = c.start('Check the project and run `node test.js`.', a, root);
+  await ready(c);
+  assert.equal(fake.requests.filter((q) => q.route.endsWith('/prompt_async')).length, 1);
+  assert.ok((r.getTask(id)?.executionEvents ?? []).some((e) => e.kind === 'task.verification'));
+  assert.ok(r.getOperations(id).some((op) => /incomplete: Run node test\.js/.test(op.resultSummary ?? '')));
+  await c.endSession(); await c.whenIdle();
+});
+
 test('a completion message cannot hide pending todos and failed tool results', async () => {
   const fake = new FakeOpenCode();
   fake.turns = [async (s) => {

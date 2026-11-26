@@ -57,6 +57,7 @@
   "config.local.ollamaEndpoint": "Ollama endpoint used by the local coding agent. Empty = the Local AI Reviewer endpoint. Only local inference is configured.",
   "config.local.contextLimit": "Context size (tokens) the local agent may use; capped by the model's own limit. Ollama allocates memory for the context it loads.",
   "config.local.outputLimit": "Maximum output tokens per local agent response.",
+  "config.local.completionCorrection": "When the local agent reports completion but recorded evidence is missing for explicit requirements, send it one correction listing the gaps. Evidence verification itself is always recorded.",
   "cmd.openReference": "Open Reference",
   "cmd.openReferenceToSide": "Open Reference to the Side",
   "cmd.copyReferencePath": "Copy Reference",

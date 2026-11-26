@@ -769,6 +769,11 @@
           "default": "plan-files",
           "description": "Local coding workflow: plan-files requests a short overall plan then sequential file edits and validation. direct keeps only basic tool/result instructions. Existing approvals and read-only permissions remain enforced."
         },
+        "visualAgent.local.completionCorrection": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.local.completionCorrection%"
+        },
         "visualAgent.local.outputLimit": {
           "type": "number",
           "default": 8192,

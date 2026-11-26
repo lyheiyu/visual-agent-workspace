@@ -22,6 +22,9 @@ import { Emitter } from '../util/emitter';
 import { describeCommand } from '../analysis/commandInfo';
 import { describeShellWrites, detectShellWrites, shellWriteBlockMessage } from '../analysis/shellWrites';
 import { classifyFailure, failureExcerpt, RetryTracker } from '../agents/toolFailures';
+import { verificationReport, verifyCompletion } from '../agents/completionVerification';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 
 /** Decides whether an operation must be approved by the user before it runs. */
 export type ApprovalPolicy = (request: OperationRequest) => boolean;
@@ -115,6 +118,35 @@ export class AgentController {
       meaningfulRetry: verdict.meaningfulRetry, loop: verdict.loop, advice: failure.advice, source: 'observed only; native recovery not altered' });
     this.recorder.addNote(id, 'controller', `${failure.category}: ${failure.advice}${excerpt ? ' Output: ' + excerpt : ''}${verdict.loop
       ? ` Repeated ${verdict.attempt}× without a file change or re-read in between (possible loop).` : verdict.meaningfulRetry ? ' Retried after a state change.' : ''}`);
+  }
+
+  /**
+   * Observation only for runtimes that own their planning and recovery (Codex, Claude Code): checks the
+   * user's requirements against recorded operations and notes gaps once per turn. The local adapter runs
+   * the same verifier itself (it can also give feedback). No model calls; native behaviour unchanged.
+   */
+  private verifyTurn(taskId: string): void {
+    const task = this.recorder.getTask(taskId);
+    if (!task || !task.session || task.session.provider === 'local') return;
+    const ops = this.recorder.getOperations(taskId);
+    const root = task.workspaceRoot ?? this.options.workspaceRoot();
+    const v = verifyCompletion({
+      instructions: [task.description, ...(task.messages ?? []).filter((m) => m.role === 'user').map((m) => m.text)],
+      commands: ops.filter((o) => o.command && TERMINAL_STATUSES.has(o.status)).map((o) => ({ command: o.command!.command, exitCode: o.command!.exitCode, seq: o.sequenceNumber,
+        ok: o.status === 'Completed' && (o.command!.exitCode === undefined || o.command!.exitCode === 0), rejected: o.status === 'Rejected' || o.status === 'Cancelled' })),
+      changes: ops.filter((o) => o.operationType === 'Edit' && o.status === 'Completed' && o.filePath).map((o) => ({ file: o.filePath!, seq: o.sequenceNumber })),
+      exists: (file) => !!root && fs.existsSync(path.resolve(root, file)),
+      readText: (file) => { try { return root ? fs.readFileSync(path.resolve(root, file), 'utf8') : undefined; } catch { return undefined; } },
+      reply: [...ops].reverse().find((o) => o.operationType === 'Analyze' && /^(Codex|Claude|Agent)\b|^Local agent:/.test(o.description) && o.resultSummary)?.resultSummary
+        ?? [...(task.messages ?? [])].reverse().find((m) => m.role === 'assistant')?.text,
+    });
+    this.recorder.recordExecution(taskId, 'task.verification', { ...v, source: 'observed only; native execution unchanged' });
+    const gaps = verificationReport({ ...v, requirements: v.requirements.filter((r) => !(r.kind === 'command' && r.status === 'blocked')) });
+    if (!gaps.length) return;
+    const id = this.recorder.recordOperation(taskId, { source: 'controller', simulated: false, operationType: 'Analyze', description: 'Completion check: evidence gaps',
+      requiresApproval: false, enforcement: 'none' }).operationId;
+    this.recorder.updateOperation(id, { status: 'Running' }, { actor: 'controller' });
+    this.recorder.updateOperation(id, { status: 'Completed', resultSummary: gaps.map((g) => '- ' + g).join('\n') }, { actor: 'controller', note: 'Deterministic check of recorded evidence' });
   }
 
   private readonly stateEmitter = new Emitter<ControllerSnapshot>();
@@ -765,6 +797,7 @@ export class AgentController {
       setAwaitingInput: (waiting) => {
         if (waiting && (this.stopRequested || this.pendingDecisions.size)) return;
         if (this.awaitingInput !== waiting) {
+          if (waiting) this.verifyTurn(ctx.taskId);
           if (waiting) this.recorder.finishTurn(ctx.taskId, 'Completed');
           this.awaitingInput = waiting;
           if (waiting) this.progress = undefined;

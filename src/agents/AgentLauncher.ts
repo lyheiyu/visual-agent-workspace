@@ -305,6 +305,7 @@ export class AgentLauncher {
       return new OpenCodeAdapter({
         resumeSessionId,
         workflow: this.cfg().get<'plan-files' | 'direct'>('local.workflow', 'plan-files'),
+        completionCorrection: this.cfg().get<boolean>('local.completionCorrection', true),
         originalRequirements: continuation?.originalRequirements,
         initialRequirements: continuation?.initialRequirements,
         diagnostics: (absolutePath) => vscode.languages.getDiagnostics(vscode.Uri.file(absolutePath))

@@ -57,6 +57,7 @@
   "config.local.ollamaEndpoint": "本地编码代理使用的 Ollama 地址。留空则使用本地 AI 审查的地址。只配置本地推理。",
   "config.local.contextLimit": "本地代理可使用的上下文大小（token），不超过模型自身上限。Ollama 会为加载的上下文分配内存。",
   "config.local.outputLimit": "本地代理每次回复的最大输出 token 数。",
+  "config.local.completionCorrection": "本地代理声称完成但明确要求缺少执行证据时，发送一次列出缺口的纠正。证据核验始终记录。",
   "cmd.openReference": "打开引用",
   "cmd.openReferenceToSide": "在侧边打开引用",
   "cmd.copyReferencePath": "复制引用",

@@ -151,7 +151,7 @@ export function requiredCommands(text: string): string[] {
 /** Files the user explicitly asked to create. */
 export function requestedNewFiles(text: string): string[] {
   const found = new Set<string>();
-  for (const m of text.matchAll(/\b(?:create|add|write)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?(?:file\s+)?(?:module\s+)?`?([\w./\\-]+\.\w+)`?/gi)) {
+  for (const m of text.matchAll(/\b(?:(?:create|add|write)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?(?:file\s+)?(?:module\s+)?|new\s+(?:file|module)\s+)`?([\w./\\-]+\.\w+)`?/gi)) {
     if (new RegExp(`^${FILE.source}$`).test(m[1])) found.add(m[1].replace(/\\/g, '/'));
   }
   return [...found];
