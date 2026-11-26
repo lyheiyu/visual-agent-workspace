@@ -9,6 +9,9 @@
     "contextLimit": 32768,
     "outputLimit": 8192
   },
+  "pilot": {
+    "tasks": ["js-lru-recency", "js-cli-json-flag"]
+  },
   "vaw": {
     "completionCorrection": true
   }

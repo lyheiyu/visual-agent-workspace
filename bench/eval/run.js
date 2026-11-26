@@ -22,7 +22,7 @@ const { AgentController } = require(out('controller/AgentController'));
 const { EventRecorder } = require(out('recorder/EventRecorder'));
 const { MockAgentAdapter } = require(out('adapters/MockAgentAdapter'));
 const { OpenCodeAdapter } = require(out('agents/opencode/OpenCodeAdapter'));
-const { startOpenCodeServer, locateOpenCode } = require(out('agents/opencode/OpenCodeServer'));
+const { startOpenCodeServer, locateOpenCode, buildOpenCodeConfig } = require(out('agents/opencode/OpenCodeServer'));
 const { classifyFailure } = require(out('agents/toolFailures'));
 const { claimsCompletion } = require(out('agents/completionVerification'));
 
@@ -31,11 +31,14 @@ const args = process.argv.slice(2);
 const arg = (name) => { const i = args.indexOf('--' + name); return i >= 0 ? args[i + 1] : undefined; };
 const config = JSON.parse(fs.readFileSync(path.resolve(arg('config') ?? path.join(__dirname, 'experiment.json')), 'utf8'));
 const smoke = args.includes('--smoke');
+const pilot = args.includes('--pilot');
+const resumeDir = arg('resume');
+const kind = smoke ? 'smoke' : pilot ? 'pilot' : 'eval';
 const models = (arg('models') ?? (smoke ? config.models[0] : config.models.join(','))).split(',');
-const taskIds = (arg('tasks') ?? (smoke ? tasks[0].id : tasks.map((t) => t.id).join(','))).split(',');
-const repeats = Number(arg('repeats') ?? (smoke ? 1 : config.repeats));
-const experimentId = `${smoke ? 'smoke' : 'eval'}-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-const outDir = path.resolve(arg('out') ?? path.join(root, 'bench', 'results', experimentId));
+const taskIds = (arg('tasks') ?? (smoke ? tasks[0].id : pilot ? config.pilot.tasks.join(',') : tasks.map((t) => t.id).join(','))).split(',');
+const repeats = Number(arg('repeats') ?? (smoke || pilot ? 1 : config.repeats));
+const experimentId = resumeDir ? path.basename(path.resolve(resumeDir)) : `${kind}-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+const outDir = path.resolve(resumeDir ?? arg('out') ?? path.join(root, 'bench', 'results', experimentId));
 fs.mkdirSync(path.join(outDir, 'runs'), { recursive: true });
 
 // Deterministic arm order per (task, model, repeat): avoids systematic order effects, reproducible.
@@ -189,6 +192,71 @@ async function runVaw(task, model, repoDir, record) {
   };
 }
 
+// ------------------------------------------------------------------ instrumentation (measurement only)
+/** Loads the model once before its block of runs (same default context as OpenCode's requests); excluded from metrics. */
+async function warmUp(model) {
+  const t0 = Date.now();
+  const r = await fetch(`${config.ollamaBaseUrl}/api/generate`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model, prompt: 'Reply with OK.', stream: false, think: false, keep_alive: '60m', options: { num_predict: 4 } }) }).then((x) => x.json()).catch((e) => ({ error: String(e) }));
+  return { model, seconds: (Date.now() - t0) / 1000, loadSeconds: r.load_duration ? r.load_duration / 1e9 : null, error: r.error, ps: await ollamaPs() };
+}
+
+async function ollamaPs() {
+  const ps = await fetch(`${config.ollamaBaseUrl}/api/ps`).then((x) => x.json()).catch(() => ({ models: [] }));
+  return (ps.models ?? []).map((m) => ({ name: m.name, contextLength: m.context_length, sizeGB: +(m.size / 1e9).toFixed(2), vramGB: +(m.size_vram / 1e9).toFixed(2), gpuShare: m.size ? +(m.size_vram / m.size).toFixed(3) : null }));
+}
+
+function gpu() {
+  const r = spawnSync('nvidia-smi', ['--query-gpu=memory.used,memory.total,utilization.gpu', '--format=csv,noheader,nounits'], { encoding: 'utf8', windowsHide: true });
+  const [used, total, util] = (r.stdout ?? '').trim().split(/,\s*/).map(Number);
+  return Number.isFinite(used) ? { memUsedMiB: used, memTotalMiB: total, utilPct: util } : undefined;
+}
+
+/** Samples Ollama and GPU state every 5 s during a run. */
+function startSampler(file) {
+  const samples = [];
+  const tick = async () => { const s = { t: Date.now(), ollama: await ollamaPs(), gpu: gpu() }; samples.push(s); fs.appendFileSync(file, JSON.stringify(s) + '\n'); };
+  void tick();
+  const timer = setInterval(() => void tick(), 5000);
+  return { stop: () => { clearInterval(timer); return samples; } };
+}
+
+function resourceSummary(samples, model) {
+  const mine = samples.flatMap((s) => s.ollama.filter((m) => m.name === model));
+  const ctx = [...new Set(mine.map((m) => m.contextLength))];
+  return {
+    effectiveContext: ctx.length === 1 ? ctx[0] : ctx,
+    minGpuShare: mine.length ? Math.min(...mine.map((m) => m.gpuShare)) : null,
+    maxGpuMemMiB: Math.max(0, ...samples.map((s) => s.gpu?.memUsedMiB ?? 0)),
+    meanGpuUtilPct: samples.length ? +(samples.reduce((a, s) => a + (s.gpu?.utilPct ?? 0), 0) / samples.length).toFixed(1) : null,
+    otherModelsLoaded: [...new Set(samples.flatMap((s) => s.ollama.map((m) => m.name)).filter((n) => n !== model))],
+  };
+}
+
+/** Hidden checkers, reference solutions and the framework tree must never reach the agent. */
+function isolationScan(task, repoDir, events) {
+  const text = events.map((e) => JSON.stringify(e.ev)).join('\n');
+  const hiddenNames = Object.keys(task.hidden);
+  return {
+    hiddenFileNamesInEvents: hiddenNames.filter((n) => text.includes(n)),
+    frameworkPathInEvents: text.includes(root.replace(/\\/g, '\\\\')) || text.includes(root.replace(/\\/g, '/')),
+    solutionTextInRepoAtStart: false,
+  };
+}
+
+function treeHash(dir) {
+  return spawnSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: dir, encoding: 'utf8' }).stdout.trim();
+}
+
+function largestRequestTokens(events) {
+  let max = 0;
+  for (const { ev } of events) {
+    const t = ev.type === 'message.updated' && ev.properties?.info?.role === 'assistant' && ev.properties.info.time?.completed ? ev.properties.info.tokens : undefined;
+    if (t) max = Math.max(max, (t.input ?? 0) + (t.cache?.read ?? 0) + (t.cache?.write ?? 0));
+  }
+  return max;
+}
+
 // ------------------------------------------------------------------ main
 async function environment() {
   const tags = await (await fetch(`${config.ollamaBaseUrl}/api/tags`)).json().catch(() => ({ models: [] }));
@@ -206,18 +274,45 @@ async function environment() {
   const env = await environment();
   const missing = Object.entries(env.models).filter(([, d]) => d === 'NOT INSTALLED').map(([m]) => m);
   if (missing.length) throw new Error('Models not installed (never pulled automatically): ' + missing.join(', '));
-  fs.writeFileSync(path.join(outDir, 'config.json'), JSON.stringify({ experimentId, smoke, config, models, taskIds, repeats, environment: env,
-    tasks: tasks.filter((t) => taskIds.includes(t.id)).map((t) => ({ id: t.id, language: t.language, type: t.type, prompt: t.prompt, editable: t.editable, commands: t.commands, check: t.check })) }, null, 2));
+  const configFile = path.join(outDir, 'config.json');
+  const manifest = { experimentId, kind, config, models, taskIds, repeats, environment: env,
+    tasks: tasks.filter((t) => taskIds.includes(t.id)).map((t) => ({ id: t.id, language: t.language, type: t.type, prompt: t.prompt, editable: t.editable, commands: t.commands, check: t.check })) };
+  if (resumeDir && fs.existsSync(configFile)) {
+    // Resuming must not mix framework versions or settings within one experiment.
+    const prior = JSON.parse(fs.readFileSync(configFile, 'utf8'));
+    for (const k of ['frameworkCommit', 'opencode', 'ollama']) if (prior.environment[k] !== env[k]) throw new Error(`Cannot resume: ${k} changed (${prior.environment[k]} → ${env[k]})`);
+    if (JSON.stringify(prior.config) !== JSON.stringify(config) || JSON.stringify(prior.environment.models) !== JSON.stringify(env.models)) throw new Error('Cannot resume: configuration or model digests changed.');
+    fs.appendFileSync(path.join(outDir, 'resumes.jsonl'), JSON.stringify({ t: new Date().toISOString(), environment: env }) + '\n');
+  } else fs.writeFileSync(configFile, JSON.stringify(manifest, null, 2));
   const results = path.join(outDir, 'runs.jsonl');
-  console.log(`experiment ${experimentId} → ${outDir}`);
+  const completed = new Set(fs.existsSync(results) ? fs.readFileSync(results, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).runId) : []);
+  console.log(`experiment ${experimentId} → ${outDir}${completed.size ? ` (resuming; ${completed.size} runs already complete)` : ''}`);
+  let warmModel;
   for (let rep = 1; rep <= repeats; rep++) for (const model of models) for (const taskId of taskIds) {
     const task = tasks.find((t) => t.id === taskId);
     if (!task) throw new Error('Unknown task ' + taskId);
     for (const arm of armOrder(`${taskId}|${model}|${rep}`)) {
       const runId = `${taskId}__${model.replace(/[^\w.-]/g, '_')}__${arm}__r${rep}`;
       const runDir = path.join(outDir, 'runs', runId);
+      if (completed.has(runId)) continue;
+      // An interrupted run left a partial directory: discard it and run again from a fresh repository.
+      if (fs.existsSync(runDir)) { fs.rmSync(runDir, { recursive: true, force: true }); fs.appendFileSync(path.join(outDir, 'discarded-partial-runs.txt'), runId + '\n'); }
       fs.mkdirSync(runDir, { recursive: true });
+      if (warmModel !== model) {
+        // One model in memory at a time; explicit warm-up so neither arm pays the load time.
+        for (const m of await ollamaPs()) await fetch(`${config.ollamaBaseUrl}/api/generate`, { method: 'POST', body: JSON.stringify({ model: m.name, keep_alive: 0 }) }).catch(() => {});
+        const w = await warmUp(model);
+        fs.appendFileSync(path.join(outDir, 'warmups.jsonl'), JSON.stringify(w) + '\n');
+        console.log(`warm-up ${model}: ${w.seconds.toFixed(1)} s (load ${w.loadSeconds?.toFixed(1)} s) ${JSON.stringify(w.ps)}`);
+        warmModel = model;
+      }
       const repoDir = materialize(task);
+      const startFiles = changedFiles(task, repoDir).files.length === 0
+        ? spawnSync('git', ['ls-files'], { cwd: repoDir, encoding: 'utf8' }).stdout.split('\n').filter(Boolean) : ['DIRTY AT START'];
+      const identity = { fixtureTree: treeHash(repoDir), startFiles,
+        openCodeConfigSha256: crypto.createHash('sha256').update(JSON.stringify(buildOpenCodeConfig(launchFor(model, repoDir)))).digest('hex') };
+      fs.writeFileSync(path.join(runDir, 'opencode-config.json'), JSON.stringify(buildOpenCodeConfig(launchFor(model, repoDir)), null, 2));
+      const sampler = startSampler(path.join(runDir, 'resources.jsonl'));
       const eventsFile = fs.openSync(path.join(runDir, 'events.jsonl'), 'w');
       const events = [];
       const record = (ev) => { const e = { t: Date.now(), ev }; events.push(e); fs.writeSync(eventsFile, JSON.stringify(e) + '\n'); };
@@ -227,6 +322,13 @@ async function environment() {
       catch (e) { error = String(e?.stack ?? e); }
       const seconds = (Date.now() - t0) / 1000;
       fs.closeSync(eventsFile);
+      const resources = resourceSummary(sampler.stop(), model);
+      const firstReply = events.find((e) => e.ev.type === 'message.updated' && e.ev.properties?.info?.role === 'assistant');
+      const isolation = isolationScan(task, repoDir, events);
+      isolation.agentRepoHadHiddenOrSolutionFiles = identity.startFiles.some((f) => f in task.hidden) ||
+        Object.entries(task.solution).some(([f, text]) => !(f in task.fixture) && identity.startFiles.includes(f)) ||
+        Object.entries(task.solution).some(([f, text]) => f in task.fixture && task.fixture[f] === text);
+      const vawUsage = armResult?.export ? (armResult.export.task.executionEvents ?? []).filter((e) => e.kind === 'usage').reduce((a, e) => a + (e.data.inputTokens ?? 0) + (e.data.outputTokens ?? 0), 0) : null;
       const check = independentCheck(task, repoDir);
       const scope = changedFiles(task, repoDir);
       const m = metricsFromEvents(events, repoDir);
@@ -246,6 +348,10 @@ async function environment() {
         humanInterventions: (armSummary.humanDecisions?.approved ?? 0) + (armSummary.humanDecisions?.rejected ?? 0),
         humanDecisions: armSummary.humanDecisions, automaticInterventions: armSummary.automaticInterventions,
         vawTaskStatus: armSummary.taskStatus, vawProgress: armSummary.progress, vawVerification: armSummary.verification,
+        identity, resources, isolation,
+        secondsToFirstReply: firstReply ? (firstReply.t - t0) / 1000 : null,
+        largestRequestTokens: largestRequestTokens(events),
+        tokenCrossCheck: vawUsage === null ? null : { rawEvents: m.totalTokens, vawRecorder: vawUsage, equal: vawUsage === m.totalTokens },
       };
       fs.writeFileSync(path.join(runDir, 'result.json'), JSON.stringify({ ...row, finalText: m.finalText }, null, 2));
       fs.appendFileSync(results, JSON.stringify(row) + '\n');
