@@ -30,13 +30,17 @@ const { claimsCompletion } = require(out('agents/completionVerification'));
 const args = process.argv.slice(2);
 const arg = (name) => { const i = args.indexOf('--' + name); return i >= 0 ? args[i + 1] : undefined; };
 const config = JSON.parse(fs.readFileSync(path.resolve(arg('config') ?? path.join(__dirname, 'experiment.json')), 'utf8'));
-const smoke = args.includes('--smoke');
-const pilot = args.includes('--pilot');
+const { resolvePlan, runCount, contextMismatch } = require('./plan');
 const resumeDir = arg('resume');
-const kind = smoke ? 'smoke' : pilot ? 'pilot' : 'eval';
-const models = (arg('models') ?? (smoke ? config.models[0] : config.models.join(','))).split(',');
-const taskIds = (arg('tasks') ?? (smoke ? tasks[0].id : pilot ? config.pilot.tasks.join(',') : tasks.map((t) => t.id).join(','))).split(',');
-const repeats = Number(arg('repeats') ?? (smoke || pilot ? 1 : config.repeats));
+const priorManifest = resumeDir
+  ? (fs.existsSync(path.join(resumeDir, 'config.json')) ? JSON.parse(fs.readFileSync(path.join(resumeDir, 'config.json'), 'utf8')) : null)
+  : undefined;
+const { kind, models, taskIds, repeats } = resolvePlan({
+  flags: ['smoke', 'pilot', 'full'].filter((f) => args.includes('--' + f)),
+  values: { models: arg('models'), tasks: arg('tasks'), repeats: arg('repeats') },
+  config, allTaskIds: tasks.map((t) => t.id), prior: priorManifest,
+});
+console.log(`plan: ${kind}, ${runCount({ models, taskIds, repeats })} runs (${models.join(', ')}; ${taskIds.length} task(s); ${repeats} repeat(s))`);
 const experimentId = resumeDir ? path.basename(path.resolve(resumeDir)) : `${kind}-${new Date().toISOString().replace(/[:.]/g, '-')}`;
 const outDir = path.resolve(resumeDir ?? arg('out') ?? path.join(root, 'bench', 'results', experimentId));
 fs.mkdirSync(path.join(outDir, 'runs'), { recursive: true });
@@ -215,7 +219,7 @@ function gpu() {
 /** Samples Ollama and GPU state every 5 s during a run. */
 function startSampler(file) {
   const samples = [];
-  const tick = async () => { const s = { t: Date.now(), ollama: await ollamaPs(), gpu: gpu() }; samples.push(s); fs.appendFileSync(file, JSON.stringify(s) + '\n'); };
+  const tick = async () => { const s = { t: Date.now(), ollama: await ollamaPs(), gpu: gpu(), ram: { freeGB: +(os.freemem() / 1e9).toFixed(2), totalGB: +(os.totalmem() / 1e9).toFixed(2) } }; samples.push(s); fs.appendFileSync(file, JSON.stringify(s) + '\n'); };
   void tick();
   const timer = setInterval(() => void tick(), 5000);
   return { stop: () => { clearInterval(timer); return samples; } };
@@ -229,6 +233,8 @@ function resourceSummary(samples, model) {
     minGpuShare: mine.length ? Math.min(...mine.map((m) => m.gpuShare)) : null,
     maxGpuMemMiB: Math.max(0, ...samples.map((s) => s.gpu?.memUsedMiB ?? 0)),
     meanGpuUtilPct: samples.length ? +(samples.reduce((a, s) => a + (s.gpu?.utilPct ?? 0), 0) / samples.length).toFixed(1) : null,
+    minFreeRamGB: samples.length ? Math.min(...samples.map((s) => s.ram.freeGB)) : null,
+    gpuMemTotalMiB: samples.find((s) => s.gpu)?.gpu.memTotalMiB ?? null,
     otherModelsLoaded: [...new Set(samples.flatMap((s) => s.ollama.map((m) => m.name)).filter((n) => n !== model))],
   };
 }
@@ -304,6 +310,8 @@ async function environment() {
         const w = await warmUp(model);
         fs.appendFileSync(path.join(outDir, 'warmups.jsonl'), JSON.stringify(w) + '\n');
         console.log(`warm-up ${model}: ${w.seconds.toFixed(1)} s (load ${w.loadSeconds?.toFixed(1)} s) ${JSON.stringify(w.ps)}`);
+        const mismatch = contextMismatch(w.ps, model, config.budget.contextLimit);
+        if (mismatch) { fs.rmSync(runDir, { recursive: true, force: true }); throw new Error('Stopping: ' + mismatch + ' (set OLLAMA_CONTEXT_LENGTH and restart Ollama).'); }
         warmModel = model;
       }
       const repoDir = materialize(task);
@@ -356,6 +364,14 @@ async function environment() {
       fs.writeFileSync(path.join(runDir, 'result.json'), JSON.stringify({ ...row, finalText: m.finalText }, null, 2));
       fs.appendFileSync(results, JSON.stringify(row) + '\n');
       fs.rmSync(repoDir, { recursive: true, force: true });
+      // Stability guard: stop between runs (the run above is recorded; continue with --resume) when free RAM or
+      // GPU memory ran critically low during the run.
+      const lowRam = resources.minFreeRamGB !== null && resources.minFreeRamGB < (config.safety?.minFreeRamGB ?? 2);
+      const gpuFull = resources.gpuMemTotalMiB && resources.maxGpuMemMiB > 0.98 * resources.gpuMemTotalMiB;
+      if (lowRam || gpuFull) {
+        console.error(`Stopping safely after ${runId}: minFreeRamGB=${resources.minFreeRamGB} maxGpuMemMiB=${resources.maxGpuMemMiB}/${resources.gpuMemTotalMiB}.`);
+        process.exit(2);
+      }
       console.log(`${runId}: success=${success} ${seconds.toFixed(0)}s tokens=${m.totalTokens} repeated=${m.repeatedFailures} falseClaim=${row.falseCompletionClaim} human=${row.humanInterventions}${error ? ' ERROR ' + error.split('\n')[0] : ''}`);
     }
   }

@@ -56,7 +56,7 @@ check command.
 - Order: repeat → model → task; within each (task, model, repeat) the arm order is a seeded hash, so neither
   arm systematically runs first (model warm-up, cache).
 - Each run starts from a fresh disposable git repository containing only the fixture.
-- Expected duration: 30 s – 300 s per run; upper bound 15 h, likely 5–8 h (27B is slowest).
+- Expected duration (from the pilot): about 2.5 h, upper bound 4.5 h; hard upper bound 15 h (300 s per run).
 
 ## Metrics (identical extraction in both arms, from the raw OpenCode event stream)
 
@@ -101,11 +101,34 @@ One task (`js-lru-recency`), `qwen3:8b`, both arms, one repeat, to verify plumbi
 hit the 300 s budget, 36 approved permission requests (all within policy), 31 repeated failures. VAW:
 succeeded in 38 s with 2 approvals. One sample; it shows the harness works, not that either arm is better.
 
+## Pilot (harness only, not evaluation data)
+
+12 runs (3 models × 2 arms × `js-lru-recency`, `js-cli-json-flag`), `bench/results/pilot-2026-11-27T14-59-16-712Z`.
+Verified: identical fixture and OpenCode config per task × model in both arms; effective context 32,768 for all
+models; raw-event and VAW token counts equal (6/6); no isolation flags; complete records; interrupted run resumed
+with only the missing run executed. Run times 10–64 s, none near 300 s. Resources: qwen3:8b 10 GB, 100% GPU;
+gpt-oss:20b 12.8 GB, 100% GPU; qwen3.8:27b 19 GB, 65% GPU, minimum free RAM 1.56 GB (safety stop triggered
+once). Estimated full run: about 2.5 h, upper bound 4.5 h.
+
+An earlier pilot attempt expanded to 180 runs because `--resume` ignored the stored scope, and ran with
+Ollama's default contexts (40,960 / 131,072 / 262,144). It is kept in `bench/results/EXCLUDED-*` and excluded.
+
+## Environment requirements
+
+- Ollama started as `ollama serve` with `OLLAMA_CONTEXT_LENGTH=32768` (the desktop app overrides this
+  setting). The runner stops if a loaded model's context differs from `budget.contextLimit`.
+- Close large applications: the runner stops between runs (resumable) when free RAM falls below 2 GB or GPU memory
+  exceeds 98%.
+
 ## Commands
 
 ```
 node bench/eval/validate-tasks.js
-node bench/eval/run.js --config bench/eval/experiment.json --smoke
-node bench/eval/run.js --config bench/eval/experiment.json          # full experiment (after approval)
+node bench/eval/run.js --smoke
+node bench/eval/run.js --pilot
+node bench/eval/run.js --full                       # full experiment (only after approval)
+node bench/eval/run.js --resume bench/results/<experiment>   # scope comes from the stored manifest
 node bench/eval/summarize.js bench/results/<experiment>
 ```
+
+A new experiment requires exactly one of `--smoke`, `--pilot`, `--full`; `--resume` refuses any scope option.

@@ -35,7 +35,7 @@ benchmark in [evaluation-plan.md](evaluation-plan.md) is the intended measure.
 | Reliability, 5 tasks × 3 (qwen3:8b) | 7/15 correct, 53 repeated failures, 1.01M tokens | 12/15, 17 repeated failures, 720k tokens |
 | Verification, 7 tasks × 3 (qwen3:8b) | 14/21 correct, 2 false completion claims | 14/21 correct, 2 false claims, 1 correction (necessary) |
 
-Test suites at the checkpoint: unit 250/250, integration 35/35. Real Claude Code continuity checks 4/4.
+Test suites at the checkpoint: unit 250/250 (258/258 with the evaluation scope tests), integration 35/35. Real Claude Code continuity checks 4/4.
 Real Codex validation is pending: the usage quota was exhausted (confirmed from Codex session logs).
 
 ## Known limitations
@@ -49,4 +49,20 @@ Real Codex validation is pending: the usage quota was exhausted (confirmed from 
 - Claude Code remaining context is unavailable; Codex occupancy is unverified in real runs.
 - Token estimates before sending are heuristic (not a tokenizer).
 - Python, Go and Java toolchains are not installed on the development machine; multi-language evaluation uses
-  JavaScript, TypeScript (Node type stripping) and Rust.
+  JavaScript, TypeScript (Node type stripping), JSON and Markdown (Rust cannot link without MSVC build tools).
+- Local models depend on the Ollama server configuration: the Ollama desktop app overrides
+  `OLLAMA_CONTEXT_LENGTH` with its own setting, so a configured context budget only holds when the server is
+  started with an explicit context length (the evaluation harness checks this and stops on a mismatch).
+- qwen3.8:27b at 32,768 context runs 65% on a 16 GB GPU and leaves about 2–3 GB of free system RAM (32 GB machine).
+
+## Development tracks
+
+| Track | Branch | Purpose |
+|---|---|---|
+| Research (frozen) | `research/eval-v1` (tag `eval-v1-frozen`) | The framework and harness exactly as evaluated. No framework changes; only harness defect fixes, each reported. |
+| Product | `dev/product` | Improvements driven by problems found in real coding projects: general-purpose solutions, minimal token overhead, native agent capabilities, human control. |
+
+- Benchmark tasks in `bench/eval/` are never used to tune product changes. A product change is evaluated by a
+  new experiment on a new frozen branch, never by re-running against tasks it was developed on.
+- Raw execution records live only in `bench/results/` (git-ignored, local). Product branches never commit them.
+- Excluded data stays in `bench/results/EXCLUDED-*` with an `EXCLUDED.md` stating why.
