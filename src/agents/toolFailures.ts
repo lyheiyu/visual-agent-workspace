@@ -99,6 +99,17 @@ export class RetryTracker {
   clear(): void { this.failures.clear(); }
 }
 
+/**
+ * Whether `target` occurs in `text` up to differences an edit tool may legitimately tolerate: line endings, any
+ * whitespace (including indentation) and escape sequences written literally ("\n", "\t", "\"").
+ */
+export function textOccurs(text: string, target: string): boolean {
+  const unescape = (s: string) => s.replace(/\\(n|t|r|"|'|`|\\)/g, (_m, c: string) => ({ n: '\n', t: '\t', r: '\r' } as Record<string, string>)[c] ?? c);
+  const norm = (s: string) => s.replace(/\s+/g, '');
+  const hay = norm(text);
+  return hay.includes(norm(target)) || hay.includes(norm(unescape(target))) || norm(unescape(text)).includes(norm(unescape(target)));
+}
+
 /** Current-file evidence for a failed text replacement (read-only). */
 export function editStateCheck(absolute: string, oldString?: string, newString?: string): string | undefined {
   let text: string;

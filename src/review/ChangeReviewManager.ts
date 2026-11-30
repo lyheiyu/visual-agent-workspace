@@ -171,7 +171,7 @@ export class ChangeReviewManager implements vscode.TextDocumentContentProvider, 
         change,
         original: original ?? '',
         proposed: change.unifiedDiff,
-        note: `${readProblem ?? ''} The patch did not apply cleanly to the current file; the right side shows the raw patch exactly as Codex sent it.`.trim(),
+        note: `${readProblem ?? ''} The patch did not apply cleanly to the current file; the right side shows the raw patch exactly as the agent sent it, not the proposed file.`.trim(),
       };
     }
 

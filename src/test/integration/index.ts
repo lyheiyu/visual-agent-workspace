@@ -23,6 +23,9 @@ import { CodexRpcClient } from '../../adapters/codex/CodexRpcClient';
 import { getProfile } from '../../adapters/codex/profiles';
 import { executeJsonEdit } from '../../agents/opencode/jsonTool';
 import { mapToolCall } from '../../agents/toolMapping';
+import { applyUnifiedDiff } from '../../review/unifiedDiff';
+import { CodexItemMapper } from '../../adapters/codex/CodexItemMapper';
+import type { AgentTaskContext, AnnouncedOperation, OperationSink, StreamingAgentAdapter, StreamingRunResult } from '../../adapters/AgentAdapter';
 
 type Case = [string, (api: VisualAgentApi) => Promise<void>];
 
@@ -1774,6 +1777,209 @@ multiFileCases.push(['staged JSON combined diff: Edit Before Apply writes user v
   }
 }]);
 
+// ------------------------------------------------------------------ proposal previews from runtime diffs
+// Replays a recorded OpenCode permission (indentation-trimmed diff) and Codex / Claude Code style proposals
+// through the real review UI. No model calls.
+type Recorded = { file: string; before: string; diff: string; after: string; rawArguments: { oldString: string; newString: string } };
+const recorded: Recorded = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', '..', 'src', 'test', 'integration', 'fixtures', 'opencode-trimmed-permission.json'), 'utf8'));
+
+async function diffTabTexts(): Promise<{ original: string; proposed: string; title: string }> {
+  const tab = await waitUntil(() => vscode.window.tabGroups.all.flatMap((g) => g.tabs).find((t) => t.input instanceof vscode.TabInputTextDiff && t.input.modified.scheme === 'visual-agent-change'), 'proposal diff tab');
+  const input = tab.input as vscode.TabInputTextDiff;
+  return { original: (await vscode.workspace.openTextDocument(input.original)).getText(), proposed: (await vscode.workspace.openTextDocument(input.modified)).getText(), title: tab.label };
+}
+
+/** A local conversation whose one turn replays the recorded OpenCode edit: raw arguments first, then the permission. */
+async function recordedEditConversation(api: VisualAgentApi, beforeOnDisk = recorded.before) {
+  const replies: string[] = [];
+  let conv: Awaited<ReturnType<typeof fakeLocalConversation>> | undefined;
+  conv = await fakeLocalConversation(api, [async (s) => {
+    s.assistant('m1');
+    const file = path.join(conv!.project, recorded.file);
+    s.tool('e1', 'edit', 'running', { filePath: file, ...recorded.rawArguments });
+    const reply = await s.permission('p1', 'edit', 'e1', { filepath: file, diff: recorded.diff });
+    replies.push(reply);
+    if (reply === 'once') { fs.writeFileSync(file, recorded.after); s.tool('e1', 'edit', 'completed', { filePath: file, ...recorded.rawArguments }, { title: recorded.file }); }
+    else s.tool('e1', 'edit', 'error', { filePath: file, ...recorded.rawArguments }, { error: 'The user rejected permission to use this specific tool call.' });
+    s.idle();
+  }]);
+  const file = path.join(conv.project, recorded.file);
+  fs.writeFileSync(file, beforeOnDisk);
+  return { conv, file, replies };
+}
+
+/** Minimal streaming agent announcing given proposals (Codex fileChange / Claude Code edit shapes) and waiting for decisions. */
+class ScriptedProposals implements StreamingAgentAdapter {
+  readonly kind = 'streaming';
+  readonly id = 'local';
+  readonly displayName = 'Scripted proposals';
+  readonly simulated = false;
+  readonly capabilities = { pause: false, interrupt: true, steer: false };
+  readonly boundary = 'Fixture';
+  readonly replies: string[] = [];
+  constructor(private readonly ops: Array<() => AnnouncedOperation>) {}
+  async run(_ctx: AgentTaskContext, sink: OperationSink): Promise<StreamingRunResult> {
+    for (const make of this.ops) {
+      const id = sink.announce(make());
+      const r = await sink.requestDecision(id, 'Patch requires approval');
+      this.replies.push(r.decision);
+      sink.complete(id, { outcome: r.decision === 'approved' ? 'Completed' : 'Rejected' });
+    }
+    return { outcome: 'completed' };
+  }
+  async interrupt(): Promise<void> {}
+}
+
+const previewCases: Case[] = [
+  ['recorded OpenCode trimmed diff: the preview shows the real before/after and approval applies it', async (api) => {
+    const { controller, recorder, controls } = api;
+    const t = await recordedEditConversation(api);
+    try {
+      // The recorded diff is not a patch of the file: this is what made the old preview show the raw patch.
+      assert.equal(applyUnifiedDiff(recorded.before, recorded.diff), undefined);
+      await api.launcher.send(t.conv.id, 'Fix LRU recency');
+      const op = await waitUntil(() => controller.getSnapshot().awaitingApprovalFor, 'proposal');
+      assert.ok(recorder.getOperation(op)!.associatedChangeId, 'reviewable change before approval');
+      await controls.runAction('review', op);
+      const shown = await diffTabTexts();
+      assert.equal(shown.original, recorded.before, 'left: the file before the edit');
+      assert.equal(shown.proposed, recorded.after, 'right: the file OpenCode will write, not the raw patch');
+      assert.doesNotMatch(shown.proposed, /^@@|^Index:|^={10}/m);
+      assert.equal(fs.readFileSync(t.file, 'utf8'), recorded.before, 'nothing written before approval');
+      await vscode.commands.executeCommand('visualAgent.approve');
+      await waitUntil(() => t.replies.length === 1, 'reply');
+      assert.equal(t.replies[0], 'once');
+      await waitUntil(() => controller.getSnapshot().awaitingInput, 'turn done');
+      assert.equal(fs.readFileSync(t.file, 'utf8'), recorded.after);
+    } finally { await t.conv.cleanup(); }
+  }],
+  ['recorded OpenCode trimmed diff: rejection declines the edit and leaves the file unchanged', async (api) => {
+    const { controller } = api;
+    const t = await recordedEditConversation(api);
+    try {
+      await api.launcher.send(t.conv.id, 'Fix LRU recency');
+      const op = await waitUntil(() => controller.getSnapshot().awaitingApprovalFor, 'proposal');
+      assert.ok(controller.reject(op, 'not this way'));
+      await waitUntil(() => t.replies.length === 1, 'reply');
+      assert.equal(t.replies[0], 'reject');
+      await waitUntil(() => controller.getSnapshot().awaitingInput, 'turn done');
+      assert.equal(fs.readFileSync(t.file, 'utf8'), recorded.before);
+    } finally { await t.conv.cleanup(); }
+  }],
+  ['recorded OpenCode trimmed diff: Edit Before Apply starts from the reconstructed file and writes the user version', async (api) => {
+    const { controller, controls } = api;
+    const t = await recordedEditConversation(api);
+    try {
+      await api.launcher.send(t.conv.id, 'Fix LRU recency');
+      const op = await waitUntil(() => controller.getSnapshot().awaitingApprovalFor, 'proposal');
+      await controls.runAction('editProposal', op);
+      const temp = await waitUntil(() => vscode.workspace.textDocuments.find((d) => d.uri.fsPath.includes(path.join('proposals', op))), 'editable copy');
+      assert.equal(temp.getText(), recorded.after, 'the editable copy is the real proposed file, not the patch text');
+      const mine = recorded.after.replace(/^ {4}get\(key\) \{/m, '  get(key) {').replace('// move key to most recent', '// refresh recency');
+      const we = new vscode.WorkspaceEdit();
+      we.replace(temp.uri, new vscode.Range(0, 0, temp.lineCount, 0), mine);
+      await vscode.workspace.applyEdit(we);
+      await controls.runAction('applyEdited', op);
+      await waitUntil(() => t.replies.length === 1, 'agent edit declined');
+      assert.equal(t.replies[0], 'reject');
+      assert.equal(fs.readFileSync(t.file, 'utf8'), mine, 'the user version is on disk');
+    } finally { await t.conv.cleanup(); }
+  }],
+  ['file changed during approval: approval is blocked until the reconstructed proposal matches the file again', async (api) => {
+    const { controller, recorder, controls } = api;
+    const t = await recordedEditConversation(api);
+    try {
+      await api.launcher.send(t.conv.id, 'Fix LRU recency');
+      const op = await waitUntil(() => controller.getSnapshot().awaitingApprovalFor, 'proposal');
+      await controls.runAction('review', op);
+      await diffTabTexts();
+      fs.writeFileSync(t.file, recorded.before + '// user note\n');
+      await vscode.commands.executeCommand('visualAgent.approve');
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(t.replies, [], 'the agent did not get approval');
+      assert.match(recorder.getOperation(op)!.history.map((h) => h.note).join(' '), /Approval blocked: lru\.js changed on disk/);
+      await assert.rejects(controls.proposals.editBeforeApplying(op), /Cannot edit: lru\.js changed on disk/);
+      fs.writeFileSync(t.file, recorded.before);
+      assert.equal((await controls.proposals.check(op)).ok, true, 'revalidated after the file was restored');
+      await vscode.commands.executeCommand('visualAgent.approve');
+      await waitUntil(() => t.replies.length === 1, 'approved');
+      assert.equal(t.replies[0], 'once');
+    } finally { await t.conv.cleanup(); }
+  }],
+  ['unavailable preview: a runtime diff that does not match the file is never shown or editable as file content', async (api) => {
+    const { controller, recorder, controls } = api;
+    // The file differs from what OpenCode diffed (changed in between): its diff cannot be applied.
+    const t = await recordedEditConversation(api, recorded.before.replace('this.map = new Map();', 'this.map = new Map(); // changed'));
+    try {
+      await api.launcher.send(t.conv.id, 'Fix LRU recency');
+      const op = await waitUntil(() => controller.getSnapshot().awaitingApprovalFor, 'proposal');
+      const record = recorder.getOperation(op)!;
+      assert.equal(record.associatedChangeId, undefined, 'no change content recorded from an unverifiable diff');
+      assert.match(record.history.map((h) => h.note ?? '').join('\n') + (record.rationale ?? ''), /Preview unavailable/);
+      await assert.rejects(controls.proposals.editBeforeApplying(op), /no proposed file change/);
+      await vscode.commands.executeCommand('visualAgent.approve');
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(t.replies, [], 'approval without a reviewable diff is refused');
+      assert.ok(!vscode.window.tabGroups.all.flatMap((g) => g.tabs).some((tab) => tab.input instanceof vscode.TabInputTextDiff && tab.input.modified.scheme === 'visual-agent-change'), 'no diff tab shows the patch as a file');
+      assert.ok(controller.reject(op, 're-read the file'));
+      await waitUntil(() => t.replies.length === 1, 'rejected');
+      assert.equal(t.replies[0], 'reject');
+    } finally { await t.conv.cleanup(); }
+  }],
+  ['Codex and Claude Code proposals: previews unchanged (exact hunks, CRLF edit, raw-patch fallback labelled and not editable)', async (api) => {
+    const { controller, controls, launcher, recorder } = api;
+    const project = fs.mkdtempSync(path.join(process.env.VAW_TEST_TEMP_DIR || os.tmpdir(), 'vaw-preview-'));
+    const codexFile = path.join(project, 'calc.py');
+    const claudeFile = path.join(project, 'notes.js');
+    fs.writeFileSync(codexFile, 'def add(a, b):\n    return a + b\n');
+    fs.writeFileSync(claudeFile, 'function hello() {\r\n  return "hi";\r\n}\r\n');
+    const mapper = new CodexItemMapper(project, (p) => fs.readFileSync(p, 'utf8'));
+    const codex = (diff: string) => () => mapper.announce({ type: 'fileChange', id: 'fc' + diff.length, status: 'inProgress', changes: [{ path: codexFile, kind: { type: 'update', move_path: null }, diff }] } as never)!;
+    const agent = new ScriptedProposals([
+      codex('@@ -2 +2,2 @@\n-    return a + b\n+    # checked\n+    return a + b\n'),
+      () => mapToolCall({ tool: 'Edit', input: { file_path: claudeFile, old_string: '  return "hi";\n}', new_string: '  return "hello";\n}' }, workspaceRoot: project }),
+      codex('@@ -1 +1 @@\n-def nothing_like_this():\n+def other():\n'),
+    ]);
+    const originalModels = launcher.models;
+    const originalCreate = launcher.createAdapter;
+    launcher.models = async () => [{ id: 'qwen3:8b', label: 'qwen3:8b', compatible: true }];
+    launcher.createAdapter = () => agent;
+    try {
+      await launcher.start({ provider: 'local', model: 'qwen3:8b', profile: 'approved-write', workspaceRoot: project, instructions: 'Preview check' });
+      const p1 = await waitUntil(() => controller.getSnapshot().awaitingApprovalFor, 'codex proposal');
+      await controls.runAction('review', p1);
+      const a = await diffTabTexts();
+      assert.equal(a.original, 'def add(a, b):\n    return a + b\n');
+      assert.equal(a.proposed, 'def add(a, b):\n    # checked\n    return a + b\n');
+      assert.ok(controller.reject(p1, 'skip'));
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+
+      const p2 = await waitUntil(() => { const id = controller.getSnapshot().awaitingApprovalFor; return id && id !== p1 ? id : undefined; }, 'claude proposal');
+      assert.ok(recorder.getOperation(p2)!.associatedChangeId, 'CRLF edit has a diff');
+      await controls.runAction('review', p2);
+      const b = await diffTabTexts();
+      assert.equal(b.proposed, 'function hello() {\r\n  return "hello";\r\n}\r\n');
+      assert.ok(controller.reject(p2, 'skip'));
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+
+      const p3 = await waitUntil(() => { const id = controller.getSnapshot().awaitingApprovalFor; return id && id !== p1 && id !== p2 ? id : undefined; }, 'non-applying codex patch');
+      await controls.runAction('review', p3);
+      const c = await diffTabTexts();
+      assert.match(c.title, /Proposed patch/, 'labelled as a patch, not as the proposed file');
+      assert.match(c.proposed, /^@@ -1 \+1 @@/m, 'raw patch shown only as a patch');
+      await assert.rejects(controls.proposals.editBeforeApplying(p3), /did not apply to the current file/);
+      assert.ok(controller.reject(p3, 'skip'));
+      await waitUntil(() => agent.replies.length === 3, 'all decided');
+      assert.deepEqual([fs.readFileSync(codexFile, 'utf8'), fs.readFileSync(claudeFile, 'utf8')], ['def add(a, b):\n    return a + b\n', 'function hello() {\r\n  return "hi";\r\n}\r\n']);
+    } finally {
+      if (controller.isActive) { controller.stop(); await controller.whenIdle(); }
+      launcher.models = originalModels;
+      launcher.createAdapter = originalCreate;
+      await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+    }
+  }],
+];
+
 export async function run(): Promise<void> {
   const ext = vscode.extensions.all.find((e) => e.packageJSON?.name === 'visual-agent-workspace');
   assert.ok(ext, 'extension found');
@@ -1781,7 +1987,7 @@ export async function run(): Promise<void> {
   await vscode.workspace.getConfiguration('visualAgent').update('stepDelayMs', 0, vscode.ConfigurationTarget.Global);
 
   let failed = 0;
-  for (const [name, fn] of [...cases, ...v03Cases, ...i18nCases, ...v04Cases, ...v05Cases, ...v05ExplainCases, ...v06Cases, ...v07Cases, ...sessionCases, ...approvalSyncCases, ...multiFileCases]) {
+  for (const [name, fn] of [...cases, ...v03Cases, ...i18nCases, ...v04Cases, ...v05Cases, ...v05ExplainCases, ...v06Cases, ...v07Cases, ...sessionCases, ...approvalSyncCases, ...multiFileCases, ...previewCases]) {
     try {
       await fn(api);
       console.log(`  ✔ ${name}`);
@@ -1794,7 +2000,7 @@ export async function run(): Promise<void> {
       }
     }
   }
-  const total = cases.length + v03Cases.length + i18nCases.length + v04Cases.length + v05Cases.length + v05ExplainCases.length + v06Cases.length + v07Cases.length + sessionCases.length + approvalSyncCases.length + multiFileCases.length;
+  const total = cases.length + v03Cases.length + i18nCases.length + v04Cases.length + v05Cases.length + v05ExplainCases.length + v06Cases.length + v07Cases.length + sessionCases.length + approvalSyncCases.length + multiFileCases.length + previewCases.length;
   console.log(`\n${total - failed}/${total} integration tests passed`);
   if (failed) {
     throw new Error(`${failed} integration test(s) failed`);

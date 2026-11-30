@@ -148,12 +148,17 @@ function editOperation(call: ToolCall, t: string, filePath: string | undefined, 
           proposed = newS;
           continue;
         }
-        if (!proposed.includes(oldS)) {
-          note = 'The text to replace was not found in the current file; the agent tool will likely fail.';
+        // Agents send "\n" line breaks; on CRLF files the runtime converts them to the file's line endings.
+        const current: string = proposed ?? '';
+        const crlf: boolean = !current.includes(oldS) && current.includes('\r\n') && !oldS.includes('\r');
+        const from: string = crlf ? oldS.replace(/\n/g, '\r\n') : oldS;
+        const to: string = crlf ? newS.replace(/\r?\n/g, '\r\n') : newS;
+        if (!proposed.includes(from)) {
+          note = 'The exact text to replace is not in the current file. If the agent runtime matches it tolerantly, its actual change is shown when it asks for approval; otherwise the edit fails.';
           proposed = undefined;
           break;
         }
-        proposed = all ? proposed.split(oldS).join(newS) : proposed.replace(oldS, () => newS);
+        proposed = all ? proposed.split(from).join(to) : proposed.replace(from, () => to);
       }
     }
     if (proposed !== undefined) {

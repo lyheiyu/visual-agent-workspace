@@ -20,6 +20,10 @@ const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 export function parseHunks(diff: string): Hunk[] {
   const hunks: Hunk[] = [];
   let current: Hunk | undefined;
+  // Lines still expected by the current hunk's header counts. While a hunk expects lines, "---"/"+++" are
+  // content (e.g. removing a Markdown rule "---" yields "----"), not file headers.
+  let oldLeft = 0;
+  let newLeft = 0;
   for (const raw of diff.replace(/\r\n/g, '\n').split('\n')) {
     const m = HUNK_RE.exec(raw);
     if (m) {
@@ -30,10 +34,13 @@ export function parseHunks(diff: string): Hunk[] {
         newLines: m[4] === undefined ? 1 : Number(m[4]),
         lines: [],
       };
+      oldLeft = current.oldLines;
+      newLeft = current.newLines;
       hunks.push(current);
       continue;
     }
-    if (!current || raw.startsWith('---') || raw.startsWith('+++') || raw.startsWith('\\')) {
+    const inHunk = !!current && (oldLeft > 0 || newLeft > 0);
+    if (!current || raw.startsWith('\\') || (!inHunk && (raw.startsWith('---') || raw.startsWith('+++')))) {
       continue;
     }
     if (raw === '' ) {
@@ -41,6 +48,8 @@ export function parseHunks(diff: string): Hunk[] {
     }
     if (raw[0] === ' ' || raw[0] === '-' || raw[0] === '+') {
       current.lines.push(raw);
+      if (raw[0] !== '+') oldLeft--;
+      if (raw[0] !== '-') newLeft--;
     }
   }
   return hunks;
@@ -106,9 +115,57 @@ export function applyUnifiedDiff(original: string, diff: string): string | undef
   return lines.join(eol) + (hadTrailingNewline || original === '' ? eol : '');
 }
 
-function findBlock(lines: string[], block: string[], expected: number): number | undefined {
+/**
+ * Applies a diff whose content lines may have been display-trimmed: some agents (OpenCode's edit tool) remove the
+ * common leading indentation from every diff line before sending it. Tries the diff exactly first; otherwise finds
+ * the single indentation width that makes every context/removed line match the file and restores it on added lines
+ * from the file's own indentation. Returns undefined when neither applies (never guesses a partial result).
+ */
+export function applyAgentDiff(original: string, diff: string): { text: string; restoredIndent?: number } | undefined {
+  const exact = applyUnifiedDiff(original, diff);
+  if (exact !== undefined) return { text: exact };
+  const hunks = parseHunks(diff);
+  if (!hunks.length) return undefined;
+  const eol = original.includes('\r\n') ? '\r\n' : '\n';
+  const hadTrailingNewline = /\r?\n$/.test(original);
+  const source = original === '' ? [] : original.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n');
+  const maxIndent = Math.min(120, Math.max(0, ...source.map((l) => /^\s*/.exec(l)![0].length)));
+  for (let n = 1; n <= maxIndent; n++) {
+    // A trimmed line is the file line minus exactly n leading whitespace characters (blank lines may be shorter).
+    const same = (fileLine: string, shown: string) => fileLine.length >= n
+      ? /^\s*$/.test(fileLine.slice(0, n)) && fileLine.slice(n) === shown
+      : shown === '' && /^\s*$/.test(fileLine);
+    const lines = [...source];
+    let offset = 0;
+    let ok = true;
+    let prefix: string | undefined;
+    for (const h of hunks) {
+      const oldBlock = h.lines.filter((l) => l[0] !== '+').map((l) => l.slice(1));
+      const expected = (h.oldLines === 0 ? h.oldStart : h.oldStart - 1) + offset;
+      const at = findBlock(lines, oldBlock, expected, same);
+      if (at === undefined) { ok = false; break; }
+      let i = at;
+      const newBlock: string[] = [];
+      for (const l of h.lines) {
+        if (l[0] === '+') { newBlock.push(l.length > 1 ? '\u0000' + l.slice(1) : ''); continue; }
+        const fileLine = lines[i++];
+        if (fileLine.length >= n && fileLine.slice(n) !== '') prefix ??= fileLine.slice(0, n);
+        if (l[0] === ' ') newBlock.push(fileLine);
+      }
+      lines.splice(at, oldBlock.length, ...newBlock);
+      offset += newBlock.length - oldBlock.length;
+    }
+    if (!ok) continue;
+    const indent = prefix ?? ' '.repeat(n);
+    const text = lines.map((l) => (l.startsWith('\u0000') ? indent + l.slice(1) : l));
+    return { text: text.join(eol) + (hadTrailingNewline || original === '' ? eol : ''), restoredIndent: n };
+  }
+  return undefined;
+}
+
+function findBlock(lines: string[], block: string[], expected: number, same: (fileLine: string, shown: string) => boolean = (a, b) => a === b): number | undefined {
   const matches = (at: number) =>
-    at >= 0 && at + block.length <= lines.length && block.every((b, i) => lines[at + i] === b);
+    at >= 0 && at + block.length <= lines.length && block.every((b, i) => same(lines[at + i], b));
   if (block.length === 0) {
     return Math.min(Math.max(expected, 0), lines.length);
   }

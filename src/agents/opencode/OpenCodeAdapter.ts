@@ -11,9 +11,9 @@ import { scriptChangeRisks, localDependencyIssues } from '../../analysis/codingV
 import { validateJsonCandidate } from '../../analysis/jsonEditing';
 import { expectsStopAfterRejection, nativeRequirements, TaskProgress } from '../taskProgress';
 import { contextCapsule, contextOccupancy, requestBudget } from '../contextManagement';
-import { classifyFailure, editStateCheck, failureExcerpt, RetryTracker } from '../toolFailures';
+import { classifyFailure, currentExcerpt, editStateCheck, failureExcerpt, RetryTracker, textOccurs } from '../toolFailures';
 import { correctionItems, verificationReport, verifyCompletion } from '../completionVerification';
-import { applyUnifiedDiff } from '../../review/unifiedDiff';
+import { applyAgentDiff, createUnifiedDiff } from '../../review/unifiedDiff';
 
 export interface OpenCodeAdapterOptions {
   /** Send one correction when a completion claim lacks evidence for explicit requirements (default true). Verification is always recorded. */
@@ -86,6 +86,8 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   private readonly contextDecisions: string[] = [];
   private readonly userInstructions: string[] = [];
   private readonly approvedScripts = new Map<string, { file: string; before: string }>();
+  /** Raw edit arguments by tool call, to compare the agent's intended text with the runtime's actual match. */
+  private readonly editInputs = new Map<string, Record<string, unknown>>();
   private readonly validationErrors = new Map<string, string[]>();
   private correctionRequested = false;
   private correctionPending = false;
@@ -449,6 +451,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const key = part.callID ?? part.id;
     const state = part.state ?? {};
     const input = state.input ?? {};
+    if (part.tool === 'edit' && typeof input.oldString === 'string' && !this.editInputs.has(key)) this.editInputs.set(key, input);
     if ((state.status === 'completed' || state.status === 'error') && !this.finishedToolCalls.has(key)) {
       this.finishedToolCalls.add(key);
       const signature = /^(bash|shell|powershell)$/i.test(part.tool) && typeof input.command === 'string'
@@ -586,6 +589,11 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const key: string = req.tool?.callID ?? `perm:${req.id}`;
     let opId = this.applier!.operationId(key);
     const md = req.metadata ?? {};
+    // OpenCode's permission diff is display-trimmed (common indentation removed from every line), so it is not
+    // a patch of the file. Rebuild the actual result from the current file and review an exact diff instead.
+    const editBefore = req.permission === 'edit' && md.filepath ? (this.options.readText ?? readTextSafe)(path.resolve(this.root, String(md.filepath))) : undefined;
+    const editAfter = req.permission === 'edit' && typeof md.diff === 'string' ? applyAgentDiff(editBefore ?? '', md.diff) : undefined;
+    const exactDiff = editAfter ? createUnifiedDiff(editBefore ?? '', editAfter.text) ?? (editAfter.restoredIndent ? undefined : md.diff) : undefined;
     if (!opId) {
       const tool = req.permission === 'edit' ? 'edit' : req.permission === 'bash' ? 'bash' : req.permission;
       const op = mapToolCall({
@@ -593,15 +601,15 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
         input: req.permission === 'bash' ? { command: md.command ?? (req.patterns ?? []).join(' ') } : { filePath: md.filepath },
         workspaceRoot: this.root,
         externalId: key,
-        unifiedDiff: typeof md.diff === 'string' ? md.diff : undefined,
+        unifiedDiff: exactDiff,
       });
       this.announced.add(key);
       this.applier!.apply({ type: 'operation.announced', key, op });
       opId = this.applier!.operationId(key)!;
-    } else if (req.permission === 'edit' && typeof md.diff === 'string' && md.filepath) {
+    } else if (req.permission === 'edit' && exactDiff && md.filepath) {
       // Announced earlier from the raw arguments, whose exact text may not match (OpenCode matches more
-      // leniently). Its permission request carries the real diff: make it reviewable before approval.
-      sink.attachChanges?.(opId, mapToolCall({ tool: 'edit', input: { filePath: md.filepath }, workspaceRoot: this.root, externalId: key, unifiedDiff: md.diff }));
+      // leniently). Its permission request carries the real result: make it reviewable before approval.
+      sink.attachChanges?.(opId, mapToolCall({ tool: 'edit', input: { filePath: md.filepath }, workspaceRoot: this.root, externalId: key, unifiedDiff: exactDiff }));
     }
     const reply = async (r: 'once' | 'reject', message?: string) => {
       if (r === 'reject' && !this.deniedTools.has(key)) this.deniedTools.set(key, this.stopAfterRejection ? 'expected-rejection' : 'blocked');
@@ -636,9 +644,19 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const command = String(md.command ?? '');
     const warn = req.permission === 'bash' && DESTRUCTIVE_COMMAND.test(command) ? '⚠ potentially destructive command' : undefined;
     const file = String(md.filepath ?? (req.patterns ?? [])[0] ?? '');
-    const before = req.permission === 'edit' ? (this.options.readText ?? readTextSafe)(path.resolve(this.root, file)) : undefined;
-    const after = typeof md.diff === 'string' ? applyUnifiedDiff(before ?? '', md.diff) : undefined;
-    const risks = after !== undefined ? scriptChangeRisks(file, before ?? '', after) : [];
+    const before = editBefore;
+    const after = editAfter?.text;
+    // OpenCode asks only after its matcher found oldString, but some of its matchers are approximate (a block
+    // whose first and last lines match). Tolerant matches (line endings, whitespace, indentation, escapes) are
+    // valid; a match whose text differs from the agent's oldString replaces something the agent did not intend.
+    const intended = this.editInputs.get(key);
+    if (req.permission === 'edit' && before !== undefined && typeof intended?.oldString === 'string' && intended.oldString && !textOccurs(before, intended.oldString)) {
+      sink.autoDecide(opId, 'rejected', 'oldString does not occur in the file (even ignoring whitespace and line endings); the runtime matched a different block approximately');
+      return reply('reject', `Your oldString does not occur in ${relPath(this.root, file)}, even ignoring whitespace, indentation and line endings, so the edit would replace a different block. It was not applied. Copy the exact current text from the file and resubmit:\n${currentExcerpt(before, intended.oldString)}`);
+    }
+    const unverifiedDiff = req.permission === 'edit' && typeof md.diff === 'string' && !editAfter
+      ? ['Preview unavailable: the runtime diff does not match the current file (it may have changed). There is no reviewable result; reject and ask the agent to re-read the file.'] : [];
+    const risks = after !== undefined ? scriptChangeRisks(file, before ?? '', after) : [...unverifiedDiff];
     if (after !== undefined && /\.json$/i.test(file)) risks.push(...validateJsonCandidate(file, before ?? '', after));
     if (risks.some((risk) => risk.startsWith('New syntax error:') || risk.startsWith('New JSON is invalid') || risk.startsWith('Original JSON is invalid') || risk.includes('removed unexpectedly') || risk.includes('lost ') || risk.includes('duplicate object IDs'))) {
       sink.autoDecide(opId, 'rejected', risks.join('\n'));

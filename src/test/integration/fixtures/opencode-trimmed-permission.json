@@ -1,0 +1,11 @@
+{
+  "source": "Recorded OpenCode 1.19.6 edit (gpt-oss:20b, task js-lru-recency, 2026-11-27): raw arguments, permission diff and file before the edit. Header paths replaced with the file name; hunk text unchanged (indentation-trimmed by OpenCode). The raw oldString is indented differently from the file, so the extension cannot rebuild the diff from the arguments and must use the permission diff.",
+  "file": "lru.js",
+  "before": "class LRU {\n  constructor(capacity) {\n    this.capacity = capacity;\n    this.map = new Map();\n  }\n\n  get(key) {\n    return this.map.get(key);\n  }\n\n  set(key, value) {\n    if (this.map.has(key)) this.map.delete(key);\n    this.map.set(key, value);\n    if (this.map.size > this.capacity) this.map.delete(this.map.keys().next().value);\n  }\n}\n\nmodule.exports = { LRU };\n",
+  "diff": "Index: lru.js\n===================================================================\n--- lru.js\n+++ lru.js\n@@ -3,11 +3,16 @@\n   this.capacity = capacity;\n   this.map = new Map();\n }\n \n-get(key) {\n-  return this.map.get(key);\n-}\n+  get(key) {\n+    if (!this.map.has(key)) return undefined;\n+    const value = this.map.get(key);\n+    // move key to most recent\n+    this.map.delete(key);\n+    this.map.set(key, value);\n+    return value;\n+  }\n \n set(key, value) {\n   if (this.map.has(key)) this.map.delete(key);\n   this.map.set(key, value);\n",
+  "rawArguments": {
+    "oldString": "    get(key) {\n      return this.map.get(key);\n    }",
+    "newString": "    get(key) {\n      if (!this.map.has(key)) return undefined;\n      const value = this.map.get(key);\n      // move key to most recent\n      this.map.delete(key);\n      this.map.set(key, value);\n      return value;\n    }"
+  },
+  "after": "class LRU {\n  constructor(capacity) {\n    this.capacity = capacity;\n    this.map = new Map();\n  }\n\n    get(key) {\n      if (!this.map.has(key)) return undefined;\n      const value = this.map.get(key);\n      // move key to most recent\n      this.map.delete(key);\n      this.map.set(key, value);\n      return value;\n    }\n\n  set(key, value) {\n    if (this.map.has(key)) this.map.delete(key);\n    this.map.set(key, value);\n    if (this.map.size > this.capacity) this.map.delete(this.map.keys().next().value);\n  }\n}\n\nmodule.exports = { LRU };\n"
+}
