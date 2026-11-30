@@ -1,7 +1,7 @@
 import { PromptAttachment, attachmentText } from '../attachments';
 import { AdapterCapabilities, AgentTaskContext, OperationSink, StreamingAgentAdapter, StreamingRunResult } from '../../adapters/AgentAdapter';
 import { NormalizedEventApplier } from '../../adapters/normalizedEvents';
-import { DESTRUCTIVE_COMMAND, insideWorkspace, isSensitive, mapToolCall, readTextSafe, relPath } from '../toolMapping';
+import { destructiveReason, fileFingerprint, insideWorkspace, isSensitive, mapToolCall, readTextSafe, relPath, shellFileEffects, shellFileNote } from '../toolMapping';
 import { OpenCodeConnection, OpenCodeConnector, OpenCodeLaunch } from './OpenCodeServer';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
@@ -10,7 +10,7 @@ import { estimateTokens } from '../../analysis/estimateTokens';
 import { scriptChangeRisks, localDependencyIssues } from '../../analysis/codingValidation';
 import { validateJsonCandidate } from '../../analysis/jsonEditing';
 import { expectsStopAfterRejection, nativeRequirements, TaskProgress } from '../taskProgress';
-import { contextCapsule, contextOccupancy, requestBudget } from '../contextManagement';
+import { contextCapsule, contextOccupancy, lengthStopCause, requestBudget } from '../contextManagement';
 import { classifyFailure, currentExcerpt, editStateCheck, failureExcerpt, RetryTracker, textOccurs } from '../toolFailures';
 import { correctionItems, verificationReport, verifyCompletion } from '../completionVerification';
 import { applyAgentDiff, createUnifiedDiff } from '../../review/unifiedDiff';
@@ -88,6 +88,9 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   private readonly approvedScripts = new Map<string, { file: string; before: string }>();
   /** Raw edit arguments by tool call, to compare the agent's intended text with the runtime's actual match. */
   private readonly editInputs = new Map<string, Record<string, unknown>>();
+  private readonly bashWorkdirs = new Map<string, string>();
+  /** Before-state of files an approved shell command visibly touches (by tool call). */
+  private readonly shellBaselines = new Map<string, { command: string; files: Map<string, string | undefined>; unverifiable: string[] }>();
   private readonly validationErrors = new Map<string, string[]>();
   private correctionRequested = false;
   private correctionPending = false;
@@ -359,8 +362,19 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
           }
           if (info.finish === 'length' && !this.limitedMessages.has(info.id) && (!info.time?.created || info.time.created >= this.turnStartedAt)) {
             this.limitedMessages.add(info.id);
-            const op = sink.announce({ operationType: 'Analyze', description: 'Local model output limit reached / 本地模型输出达到上限' });
-            sink.complete(op, { outcome: 'Failed', resultSummary: `The model stopped at its output limit (${this.options.launch.outputLimit} tokens). This is not evidence that files were created or the task completed. Check the recorded Edit operations. Break the task into a small first file, or choose a model/context size that fits this machine. / 模型输出被截断，不代表文件已创建；请查看实际编辑记录，并将任务拆成较小步骤。` });
+            const { contextLimit, outputLimit } = this.options.launch;
+            const stop = lengthStopCause(info.tokens, contextLimit, outputLimit);
+            const used = stop.contextTokens !== undefined ? ` (reported: ${stop.contextTokens} tokens in context, ${stop.outputTokens} output)` : ' (no token usage was reported)';
+            const [title, explanation] = stop.cause === 'context'
+              ? ['Local model context window full / 本地模型上下文窗口已满',
+                `The reply stopped because the context window (${contextLimit} tokens configured) was full${used}. Large file reads fill it quickly: read only the needed line ranges or search first. / 上下文窗口已满，请只读取所需行范围或先搜索。`]
+              : stop.cause === 'output'
+                ? ['Local model output limit reached / 本地模型输出达到上限',
+                  `The model stopped at its output limit (${outputLimit} tokens configured)${used}. Break the task into smaller steps. / 输出达到上限，请将任务拆成较小步骤。`]
+                : ['Local model reply truncated (cause unknown) / 本地模型回复被截断（原因未知）',
+                  `The runtime reported a length stop, but the usage metrics do not identify the limit${used}; configured context ${contextLimit}, output ${outputLimit} tokens. / 运行时报告长度截断，但用量数据无法确定是哪项上限。`];
+            const op = sink.announce({ operationType: 'Analyze', description: title });
+            sink.complete(op, { outcome: 'Failed', resultSummary: `${explanation} This is not evidence that files were created or the task completed; check the recorded Edit operations. / 截断不代表文件已创建或任务完成，请查看实际编辑记录。` });
           }
           // No silent model substitution: every reply must come from the selected local model.
           if (info.providerID && (info.providerID !== 'ollama' || info.modelID !== this.options.launch.model) && !this.modelViolation) {
@@ -452,6 +466,8 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const state = part.state ?? {};
     const input = state.input ?? {};
     if (part.tool === 'edit' && typeof input.oldString === 'string' && !this.editInputs.has(key)) this.editInputs.set(key, input);
+    if (/^(bash|shell)$/i.test(String(part.tool)) && typeof input.workdir === 'string') this.bashWorkdirs.set(key, input.workdir);
+    if ((state.status === 'completed' || state.status === 'error') && this.shellBaselines.has(key)) this.recordShellChanges(key);
     if ((state.status === 'completed' || state.status === 'error') && !this.finishedToolCalls.has(key)) {
       this.finishedToolCalls.add(key);
       const signature = /^(bash|shell|powershell)$/i.test(part.tool) && typeof input.command === 'string'
@@ -642,7 +658,9 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       return reply('reject', `"${req.permission}" is not allowed in this session.`);
     }
     const command = String(md.command ?? '');
-    const warn = req.permission === 'bash' && DESTRUCTIVE_COMMAND.test(command) ? '⚠ potentially destructive command' : undefined;
+    const destructive = req.permission === 'bash' ? destructiveReason(command) : undefined;
+    const warn = destructive ? `⚠ potentially destructive command (${destructive})` : undefined;
+    const shellNotes = req.permission === 'bash' ? shellFileNote(command) : [];
     const file = String(md.filepath ?? (req.patterns ?? [])[0] ?? '');
     const before = editBefore;
     const after = editAfter?.text;
@@ -672,9 +690,11 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     if (req.permission === 'edit' && /(^|[\\/])(__tests__|tests?)([\\/]|$)|[._](test|spec)\.[^\\/]+$/i.test(file)) {
       risks.push('Test file change: verify it implements an explicitly requested test update. Never weaken assertions to hide a source defect.');
     }
-    const { decision, reason } = await sink.requestDecision(opId, [warn, ...risks].filter(Boolean).join('\n') || undefined);
+    const { decision, reason } = await sink.requestDecision(opId, [warn, ...shellNotes, ...risks].filter(Boolean).join('\n') || undefined);
     if (decision === 'approved' && !this.stoppingForLimit) {
       this.contextDecisions.push(`approved ${req.permission}: ${file || command}`);
+      // Snapshot files a shell command visibly touches, so the actual change can be recorded after it runs.
+      if (req.permission === 'bash' && shellNotes.length) this.shellBaselines.set(key, this.shellSnapshot(command, this.bashWorkdirs.get(key)));
       if (req.permission === 'edit' && (before !== undefined || after !== undefined) && !this.scriptBaselines.has(file)) this.scriptBaselines.set(file, before ?? '');
       if (req.permission === 'edit' && this.options.diagnostics && !this.diagnosticBaselines.has(file)) {
         this.diagnosticBaselines.set(file, this.options.diagnostics(path.resolve(this.root, file)));
@@ -687,6 +707,47 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     this.contextDecisions.push(`${decision}: ${reason ?? 'No reason supplied'}`);
     this.deniedTools.set(key, decision === 'cancelled' ? 'cancelled' : this.stopAfterRejection ? 'expected-rejection' : 'blocked');
     return reply('reject', reason ?? (decision === 'cancelled' ? 'Task stopped.' : 'Rejected by the user.'));
+  }
+
+  /** Content fingerprints of the files a shell command names (undefined = absent). Read-only. */
+  private shellSnapshot(command: string, workdir?: string) {
+    const { effects, unverifiable } = shellFileEffects(command);
+    const base = workdir && insideWorkspace(this.root, workdir) ? path.resolve(this.root, workdir) : this.root;
+    const files = new Map<string, string | undefined>();
+    const notes = [...unverifiable];
+    for (const p of effects.flatMap((e) => e.paths)) {
+      const abs = path.resolve(base, p);
+      if (!insideWorkspace(this.root, abs)) { notes.push(`${p} is outside the workspace (not tracked)`); continue; }
+      files.set(abs, fileFingerprint(abs));
+    }
+    return { command, files, unverifiable: notes };
+  }
+
+  /** After an approved shell command finished: record the file changes actually observed on disk. */
+  private recordShellChanges(key: string): void {
+    const baseline = this.shellBaselines.get(key)!;
+    this.shellBaselines.delete(key);
+    const changed: string[] = [];
+    const seq = this.toolSeq + 1; // the shell command's own sequence number (assigned by trackOutcome next)
+    for (const [abs, before] of baseline.files) {
+      const after = fileFingerprint(abs);
+      if (after === before) continue;
+      const rel = relPath(this.root, abs);
+      changed.push(`${rel} (${before === undefined ? 'created' : after === undefined ? 'deleted' : 'modified'})`);
+      this.changedFiles.add(rel);
+      this.changeLog.push({ file: rel, seq });
+      this.retry.touch(abs, true);
+    }
+    if (!changed.length && !baseline.unverifiable.length) return;
+    const sink = this.sink!;
+    const summary = [
+      ...(changed.length ? [`Detected on disk: ${changed.join(', ')}.`] : baseline.files.size ? ['No change detected in the named files.'] : []),
+      ...(baseline.unverifiable.length ? [`Scope not verified: ${baseline.unverifiable.join('; ')}. Other files may have changed.`] : []),
+      'Changed outside the patch review; inspect the files before relying on them.',
+    ].join(' ');
+    sink.recordExecution?.('shell.file-changes', { command: baseline.command.slice(0, 300), detected: changed, unverifiable: baseline.unverifiable });
+    const op = sink.announce({ operationType: 'Analyze', description: changed.length ? `Shell command changed files: ${changed.join(', ')}`.slice(0, 160) : 'Shell command: file changes not verifiable' });
+    sink.complete(op, { outcome: 'Completed', resultSummary: summary });
   }
 
   /** Classifies a finished tool call from its actual result; returns concise advice for a failure. */

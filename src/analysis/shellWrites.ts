@@ -189,7 +189,7 @@ function stripBodies(text: string): { text: string; bodies: Array<{ opener: stri
 }
 
 /** Same-length copy with the contents of '…' and "…" replaced by spaces. */
-function maskQuoted(text: string): string {
+export function maskQuoted(text: string): string {
   let out = '';
   let quote: string | undefined;
   for (let i = 0; i < text.length; i++) {

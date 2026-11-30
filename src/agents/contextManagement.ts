@@ -33,6 +33,27 @@ export function contextOccupancy(window: number | undefined, tokensInContext: nu
   return { contextWindow: window, usedTokens: used, remainingTokens: window - used, usedPercent: Math.round((used / window) * 100), source: 'derived from provider-reported usage' };
 }
 
+/**
+ * Why a reply stopped with finish=length, from provider-reported usage only. "context" when prompt plus output
+ * filled the configured window, "output" when the output reached the configured output limit, "unknown" when the
+ * metrics are missing or match neither (never guessed).
+ */
+export function lengthStopCause(
+  tokens: { input?: number; output?: number; reasoning?: number; cache?: { read?: number; write?: number } } | undefined,
+  contextLimit: number | undefined,
+  outputLimit: number | undefined,
+): { cause: 'context' | 'output' | 'unknown'; contextTokens?: number; outputTokens?: number } {
+  if (!tokens || (tokens.input === undefined && tokens.output === undefined)) return { cause: 'unknown' };
+  const outputTokens = (tokens.output ?? 0) + (tokens.reasoning ?? 0);
+  const contextTokens = (tokens.input ?? 0) + (tokens.cache?.read ?? 0) + (tokens.cache?.write ?? 0) + outputTokens;
+  if (contextTokens === 0) return { cause: 'unknown', contextTokens, outputTokens };
+  // Tolerance for tokenizer rounding and provider accounting (1% of the limit, at least 16 tokens).
+  const near = (value: number, limit: number) => value >= limit - Math.max(16, Math.ceil(limit * 0.01));
+  if (contextLimit && near(contextTokens, contextLimit)) return { cause: 'context', contextTokens, outputTokens };
+  if (outputLimit && near(outputTokens, outputLimit)) return { cause: 'output', contextTokens, outputTokens };
+  return { cause: 'unknown', contextTokens, outputTokens };
+}
+
 export interface ContextMessage { role: 'system' | 'user' | 'assistant'; content: string }
 
 /** Small extension-owned state supplement; never a replacement for native history. */

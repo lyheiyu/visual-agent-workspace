@@ -1,0 +1,27 @@
+{
+ "source": "Recorded local-agent session (OpenCode 1.19.6 + qwen3.8:27b, 2026-11-30): every bash permission request and the first finish=length usage. Commands verbatim; no paths outside the project.",
+ "contextLimit": 32768,
+ "outputLimit": 8192,
+ "lengthStopTokens": {
+  "total": 32767,
+  "input": 13113,
+  "output": 3283,
+  "reasoning": 0,
+  "cache": {
+   "write": 0,
+   "read": 16371
+  }
+ },
+ "bashCommands": [
+  "Get-ChildItem -Recurse -Depth 3 | Select-Object FullName | Format-Table -AutoSize",
+  "node -e \"JSON.parse(require('fs').readFileSync('data/world_story.json','utf8'));console.log('JSON valid')\"",
+  "node -e \"const s=require('fs').readFileSync('index.html','utf8');const m=s.match(/const DB=(\\{.*?\\})\\;function unlocked/);const db=JSON.parse(m[1]);console.log('regions',db.regions.length,'npcs',db.npcs.length,'quests',db.quests.length,'endings',(db.endings||[]).length);console.log('market npcs:',db.npcs.filter(n=>n.region==='market').map(n=>n.id+' '+n.name));console.log('quest keys:',Object.keys(db.quests[0]));console.log(JSON.stringify(db.quests[0],null,1).slice(0,600));\"",
+  "node -e \"const s=require('fs').readFileSync('index.html','utf8');const i=s.indexOf('const DB=')+('const DB='.length);let depth=0,started=false,end=-1;for(let j=i;j<s.length;j++){const c=s[j];if(c==='{'){depth++;started=true}if(c==='}'){depth--;if(started&&depth===0){end=j+1;break}}}const db=JSON.parse(s.slice(i,end));console.log('regions',db.regions.length,'npcs',db.npcs.length,'quests',db.quests.length,'endings',(db.endings||[]).length);console.log('market npcs:',db.npcs.filter(n=>n.region==='market').map(n=>n.id+' '+n.name).join(' | '));console.log('quest0 keys:',Object.keys(db.quests[0]).join(','));console.log('Q01:',JSON.stringify(db.quests.find(q=>q.id==='Q01')).slice(0,500));\"",
+  "node -e \"try{JSON.parse(require('fs').readFileSync('data/world_story.json','utf8');console.log('JSON OK')}catch(e){console.log('ERR:',e.message)}\"",
+  "node -e 'const s=require(\"fs\").readFileSync(\"data/world_story.json\",\"utf8\");try{const d=JSON.parse(s);console.log(\"JSON OK | top keys:\",Object.keys(d).join(\",\"));console.log(\"regions\",d.regions.length,\"npcs\",(d.npcs||[]).length,\"main\",(d.main_quests||[]).length,\"side\",(d.side_quests||[]).length,\"endings\",(d.endings||[]).length)}catch(e){const m=String(e.message).match(/position (\\d+)/);const p=m?+m[1]:0;console.log(\"PARSE ERR:\",e.message);console.log(\"---context around pos \"+p+\"---\");console.log(JSON.stringify(s.slice(Math.max(0,p-140),p+100)))}'",
+  "node -e 'const s=require(\"fs\").readFileSync(\"index.html\",\"utf8\");const i=s.indexOf(\"const DB=\")+9;let depth=0,started=false,end=-1;for(let j=i;j<s.length;j++){if(s[j]===\"{\"){if(!started){started=true}depth++}else if(s[j]===\"}\"){depth--;if(started&&depth===0){end=j+1;break}}}const db=JSON.parse(s.slice(i,end));console.log(\"act1 quests:\");db.quests.filter(q=>q.act===1).forEach(q=>{console.log(q.id,\"| region:\",q.region,\"| giver:\",q.giver,\"| prereq:\",JSON.stringify(q.prereq));(q.choices||[]).forEach(c=>console.log(\"   choice:\",c.text,\"=> flag:\",c.flag,\"| effects:\",JSON.stringify(c.effects)))});console.log(\"all quest ids:\",db.quests.map(q=>q.id).join(\" \"))'",
+  "node -e 'const s=require(\"fs\").readFileSync(\"data/world_story.json\",\"utf8\");const top=(s.match(/^  \"[a-zA-Z_]+\":/gm)||[]).join(\" | \");console.log(\"top keys:\",top);const qids=(s.match(/\"id\": \"(Q\\d+[A-Z]?|S\\d+)\"/g)||[]).join(\" \");console.log(\"quest ids in JSON:\",qids);const givers=(s.match(/\"giver\": \"([^\"]+)\"/g)||[]).join(\" \");console.log(\"givers:\",givers);const rel=s.indexOf('\"npcs\"');const npcIds=(s.slice(rel).match(/\"id\": \"([a-z_]+)\"/g)||[]);console.log(\"npc count approx:\",npcIds.length)'",
+  "node _analyze.js",
+  "Move-Item -Force _analyze.js _analyze.cjs; node _analyze.cjs"
+ ]
+}

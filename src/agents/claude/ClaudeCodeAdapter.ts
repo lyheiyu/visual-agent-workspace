@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import { PromptAttachment, attachmentText } from '../attachments';
 import { AdapterCapabilities, AgentTaskContext, OperationSink, StreamingAgentAdapter, StreamingRunResult } from '../../adapters/AgentAdapter';
 import { NormalizedEventApplier } from '../../adapters/normalizedEvents';
-import { DESTRUCTIVE_COMMAND, insideWorkspace, isSensitive, mapToolCall, readTextSafe, relPath, str } from '../toolMapping';
+import { destructiveReason, shellFileNote, insideWorkspace, isSensitive, mapToolCall, readTextSafe, relPath, str } from '../toolMapping';
 import { SOURCE_EDIT_POLICY } from '../editPolicy';
 
 /**
@@ -379,8 +379,10 @@ export class ClaudeCodeAdapter implements StreamingAgentAdapter {
       return { behavior: 'deny', message: `${toolName} is not allowed in this session.` };
     }
     const command = str(input, 'command') ?? '';
-    const warn = /^bash$/i.test(toolName) && DESTRUCTIVE_COMMAND.test(command) ? '⚠ potentially destructive command' : undefined;
-    const { decision, reason } = await sink.requestDecision(opId, warn);
+    const bash = /^bash$/i.test(toolName);
+    const destructive = bash ? destructiveReason(command) : undefined;
+    const notes = [destructive ? `⚠ potentially destructive command (${destructive})` : undefined, ...(bash ? shellFileNote(command) : [])].filter(Boolean);
+    const { decision, reason } = await sink.requestDecision(opId, notes.join('\n') || undefined);
     if (decision === 'approved') {
       sink.markRunning(opId, 'Approved by user; Claude Code runs it');
       return { behavior: 'allow', updatedInput: input };

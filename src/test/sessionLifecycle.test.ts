@@ -449,7 +449,9 @@ test('thinking-only generation reaching the output limit is reported as failure,
   assert.match(thinkingLabel, /reasoning/);
   const turn = r.getTask(id)!.turns![0];
   assert.equal(turn.failedOperations, 1, 'a duplicate final event must not duplicate the warning');
-  assert.match(turn.report!, /output limit/);
+  // No usage was reported with the length stop: the cause must not be guessed.
+  assert.match(turn.report!, /truncated \(cause unknown\)/);
+  assert.doesNotMatch(turn.report!, /output limit reached/);
   assert.match(turn.report!, /No recorded file edits/);
   assert.ok(!JSON.stringify(r.exportHistory()).includes('PRIVATE_REASONING_DO_NOT_STORE'));
   assert.equal(c.getSnapshot().progress, undefined, 'idle clears thinking status');

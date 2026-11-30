@@ -1,4 +1,6 @@
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { maskQuoted } from '../analysis/shellWrites';
 import * as path from 'node:path';
 import { AnnouncedOperation } from '../adapters/AgentAdapter';
 import { analyzeFileChange } from '../analysis/changeAnalysis';
@@ -25,9 +27,120 @@ export interface ToolCall {
 const TEST_COMMAND =
   /\b(pytest|py\.test|unittest|jest|vitest|mocha|(npm|pnpm|yarn)\s+(run\s+)?test|node\s+[\w./-]*test[\w./-]*\.m?[jt]s|go\s+test|cargo\s+test|dotnet\s+test|mvn\s+test|gradle\s+test|ctest)\b/i;
 
-/** Commands that can destroy work or data; shown with a warning when approval is requested. */
-export const DESTRUCTIVE_COMMAND =
-  /(^|[;&|]\s*)(rm|rmdir|del|erase|rd|format|mkfs|dd|shred|truncate)\b|\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|push\b|checkout\s+--\s|branch\s+-D|rebase\b|filter-branch)|\bRemove-Item\b|\bchmod\s+-R\b|\bchown\s+-R\b|>\s*[^&|]+$/i;
+/**
+ * Commands that can destroy work or data; shown with a warning when approval is requested.
+ * A command word must stand alone (`format C:` matches, `Format-Table` does not). Searched in the full text,
+ * including quoted scripts, so inline deletions stay flagged.
+ */
+const DESTRUCTIVE_WORDS =
+  /(^|[;&|(]\s*)(rm|rmdir|del|erase|rd|format|mkfs|dd|shred|truncate)(?![\w-])|\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f|push\b|checkout\s+--\s|branch\s+-D|rebase\b|filter-branch)|\bRemove-Item\b|\bchmod\s+-R\b|\bchown\s+-R\b/i;
+
+const NULL_TARGET = /^(\$null|nul|\/dev\/null)$/i;
+/** File targets of shell output redirection outside quotes (`> f`, `>> f`, `2> f`); `=>`, `->`, `>=`, `>&1` are not. */
+export function redirectionTargets(command: string): string[] {
+  const text = maskQuoted(command);
+  const targets: string[] = [];
+  const re = /(^|[^=\-<>])>>?(?![=&>])\s*([^\s&|;<>]+)/g;
+  for (let m: RegExpExecArray | null; (m = re.exec(text));) {
+    const raw = command.slice(m.index + m[0].length - m[2].length, m.index + m[0].length);
+    if (!NULL_TARGET.test(raw)) targets.push(raw.replace(/^["']|["']$/g, ''));
+  }
+  return targets;
+}
+
+/** Why a shell command is potentially destructive, or undefined. */
+export function destructiveReason(command: string): string | undefined {
+  const word = DESTRUCTIVE_WORDS.exec(command);
+  if (word) return (word[2] ?? word[0].trim()).replace(/\s+/g, ' ');
+  const targets = redirectionTargets(command);
+  return targets.length ? `output redirection overwrites ${targets.join(', ')}` : undefined;
+}
+
+/** Back-compatible predicate form of destructiveReason. */
+export const DESTRUCTIVE_COMMAND = { test: (command: string): boolean => destructiveReason(command) !== undefined };
+
+/**
+ * File operations a shell command performs that the content-write guard (analysis/shellWrites, which blocks
+ * shell writes of file content before execution) does not block: moving, copying, deleting and creating empty
+ * items. These can still run after approval, so they are announced and their on-disk effect recorded.
+ */
+export interface ShellFileEffect { action: 'move' | 'copy' | 'delete' | 'create'; paths: string[] }
+
+const SHELL_FILE_COMMANDS: Record<string, ShellFileEffect['action']> = {
+  'move-item': 'move', mv: 'move', move: 'move', mi: 'move', ren: 'move', rename: 'move', 'rename-item': 'move', rni: 'move',
+  'copy-item': 'copy', cp: 'copy', copy: 'copy', cpi: 'copy',
+  'remove-item': 'delete', rm: 'delete', del: 'delete', erase: 'delete', ri: 'delete', rd: 'delete', rmdir: 'delete', unlink: 'delete',
+  'new-item': 'create', ni: 'create', mkdir: 'create', md: 'create', touch: 'create',
+};
+/** Named parameters whose value is a path; other `-Name value` parameters are skipped. */
+const PATH_PARAMS = /^-(path|literalpath|destination|target|newname)$/i;
+const VALUE_PARAMS = /^-(value|encoding|itemtype|filter|include|exclude)$/i;
+/** Inline interpreter code that moves, copies or deletes files (content writes are blocked by the guard). */
+const INLINE_FILE_OPS = /\b(rmSync|unlinkSync|unlink|rmdirSync|rmdir|renameSync|rename|copyFileSync|copyFile|cpSync|mkdirSync|Remove-Item|Move-Item|Copy-Item|shutil\.(?:move|copy\w*|rmtree)|os\.(?:remove|rename|replace|unlink|rmdir|makedirs|mkdir))\s*\(/;
+
+function shellWords(segment: string): string[] {
+  const words: string[] = [];
+  const re = /"((?:[^"`\\]|[`\\].)*)"|'([^']*)'|(\S+)/g;
+  for (let m: RegExpExecArray | null; (m = re.exec(segment));) words.push(m[1] ?? m[2] ?? m[3]);
+  return words;
+}
+
+/**
+ * Files a shell command visibly creates, moves, copies, deletes or writes, from its own text only. Anything whose
+ * scope cannot be read from the text (wildcards, variables, inline scripts that write files) is listed under
+ * `unverifiable` instead of being guessed.
+ */
+export function shellFileEffects(command: string): { effects: ShellFileEffect[]; unverifiable: string[] } {
+  const effects: ShellFileEffect[] = [];
+  const unverifiable: string[] = [];
+  const blank = maskQuoted(command);
+  // Split on command separators outside quotes, keeping original text per segment.
+  const segments: string[] = [];
+  let start = 0;
+  for (let i = 0; i < blank.length; i++) {
+    const two = blank.slice(i, i + 2);
+    if (two === '&&' || two === '||') { segments.push(command.slice(start, i)); start = i + 2; i++; }
+    else if (';|\n'.includes(blank[i]) || (blank[i] === '&' && blank[i + 1] !== '1' && blank[i - 1] !== '>')) { segments.push(command.slice(start, i)); start = i + 1; }
+  }
+  segments.push(command.slice(start));
+  for (const seg of segments) {
+    const words = shellWords(seg.replace(/(^|[^=\-<>])>>?(?![=&>])\s*\S+/g, '$1'));
+    if (!words.length) continue;
+    const name = words[0].replace(/^&\s*/, '').toLowerCase();
+    const action = SHELL_FILE_COMMANDS[name];
+    if (!action) {
+      if (/^(node|python3?|py|perl|ruby|deno|bun|pwsh|powershell)(\.exe)?$/.test(name) && INLINE_FILE_OPS.test(seg)) {
+        unverifiable.push(`inline ${name} code moves, copies or deletes files`);
+      }
+      continue;
+    }
+    // New-Item -Value writes content: handled (blocked) by the content-write guard.
+    if (action === 'create' && words.some((w) => /^-Value$/i.test(w))) continue;
+    const paths: string[] = [];
+    for (let i = 1; i < words.length; i++) {
+      const w = words[i];
+      if (PATH_PARAMS.test(w)) { if (words[i + 1]) paths.push(words[++i]); continue; }
+      if (VALUE_PARAMS.test(w)) { i++; continue; }
+      if (w.startsWith('-')) continue;
+      paths.push(w);
+    }
+    const vague = paths.filter((p) => /[*?$]|^~/.test(p));
+    if (vague.length) unverifiable.push(`${name} ${vague.join(' ')} (wildcard or variable)`);
+    const exact = paths.filter((p) => !vague.includes(p));
+    if (exact.length) effects.push({ action, paths: exact });
+    else if (!vague.length) unverifiable.push(`${name} without a readable path`);
+  }
+  return { effects, unverifiable };
+}
+
+/** One approval note per file-modifying shell command; empty when none is detected. */
+export function shellFileNote(command: string): string[] {
+  const { effects, unverifiable } = shellFileEffects(command);
+  return [
+    ...effects.map((e) => `Modifies files via shell (${e.action}): ${e.paths.join(e.action === 'move' || e.action === 'copy' ? ' → ' : ', ')}`),
+    ...unverifiable.map((u) => `May modify files via shell; scope cannot be verified: ${u}`),
+  ];
+}
 
 /** Files the local agent must never read or modify. Patterns are matched against workspace-relative paths. */
 export const SENSITIVE_PATH = /(^|\/)(\.git(\/|$)|\.env($|\.)|\.npmrc$|\.pypirc$|\.netrc$|id_(rsa|ed25519|ecdsa)|.*\.(pem|key|p12|pfx)$|.*credentials.*\.json$)/i;
@@ -60,6 +173,18 @@ export function readTextSafe(p: string): string | undefined {
   try {
     const st = fs.statSync(p);
     return st.isFile() && st.size < 2_000_000 ? fs.readFileSync(p, 'utf8') : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Content fingerprint of a path (sha1 of the bytes; size+mtime above 20 MB; "dir" for directories); undefined if absent. */
+export function fileFingerprint(p: string): string | undefined {
+  try {
+    const st = fs.statSync(p);
+    if (st.isDirectory()) return 'dir';
+    if (st.size > 20_000_000) return `size:${st.size}:${st.mtimeMs}`;
+    return createHash('sha1').update(fs.readFileSync(p)).digest('hex');
   } catch {
     return undefined;
   }
