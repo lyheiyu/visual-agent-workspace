@@ -23,6 +23,8 @@ import { describeCommand } from '../analysis/commandInfo';
 import { describeShellWrites, detectShellWrites, shellWriteBlockMessage } from '../analysis/shellWrites';
 import { classifyFailure, failureExcerpt, RetryTracker } from '../agents/toolFailures';
 import { EvidenceLedger, observationsFromOperations } from '../agents/evidenceLedger';
+import { ProgressMonitor } from '../agents/progressMonitor';
+import { failureDespiteExitZero } from '../agents/toolFailures';
 import { fileFingerprint } from '../agents/toolMapping';
 import { verificationReport, verifyCompletion } from '../agents/completionVerification';
 import * as fs from 'node:fs';
@@ -137,7 +139,7 @@ export class AgentController {
     const v = verifyCompletion({
       instructions: [task.description, ...(task.messages ?? []).filter((m) => m.role === 'user').map((m) => m.text)],
       commands: ops.filter((o) => o.command && TERMINAL_STATUSES.has(o.status)).map((o) => ({ command: o.command!.command, exitCode: o.command!.exitCode, seq: o.sequenceNumber,
-        ok: o.status === 'Completed' && (o.command!.exitCode === undefined || o.command!.exitCode === 0), rejected: o.status === 'Rejected' || o.status === 'Cancelled' })),
+        ok: o.status === 'Completed' && (o.command!.exitCode === undefined || o.command!.exitCode === 0) && !failureDespiteExitZero(o.command!.stdout), rejected: o.status === 'Rejected' || o.status === 'Cancelled' })),
       changes: ops.filter((o) => o.operationType === 'Edit' && o.status === 'Completed' && o.filePath).map((o) => ({ file: o.filePath!, seq: o.sequenceNumber })),
       exists: (file) => !!root && fs.existsSync(path.resolve(root, file)),
       readText: (file) => { try { return root ? fs.readFileSync(path.resolve(root, file), 'utf8') : undefined; } catch { return undefined; } },
@@ -146,7 +148,14 @@ export class AgentController {
     this.recorder.recordExecution(taskId, 'task.verification', { ...v, source: 'observed only; native execution unchanged' });
     // Same evidence ledger as the local agent, from recorded operations; recorded only (native context untouched).
     const ledger = new EvidenceLedger((file) => (root ? fileFingerprint(path.resolve(root, file)) : undefined));
-    for (const o of observationsFromOperations(ops)) ledger.observe(o);
+    // Activity vs new evidence vs verified progress, replayed from the recorded operations (passive, recorded only).
+    const progress = new ProgressMonitor();
+    const signals: unknown[] = [];
+    for (const o of observationsFromOperations(ops)) {
+      ledger.observe(o);
+      signals.push(...progress.step(ledger.snapshot()).map((s) => ({ ...s, seq: o.seq })));
+    }
+    this.recorder.recordExecution(taskId, 'progress.summary', { ...progress.summary(), signals, unsupportedClaims: v.unsupportedClaims.length, source: 'observed only; replayed from recorded operations' });
     if (v.claimsCompletion) ledger.observe({ kind: 'claim', ok: true, seq: ops.length ? Math.max(...ops.map((o) => o.sequenceNumber)) : 0, text: reply ?? '' });
     const entries = ledger.snapshot();
     if (entries.length) this.recorder.recordExecution(taskId, 'evidence.ledger', { entries: entries.slice(0, 80), total: entries.length, source: 'observed only; not injected (native context management unchanged)' });

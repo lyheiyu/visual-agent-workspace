@@ -52,6 +52,9 @@ const model = 'qwen3.8:27b', endpoint = 'http://127.0.0.1:11434';
     ledgerFailures: ledger.filter((e) => e.kind === 'failure').map((e) => ({ status: e.status, summary: e.summary, cause: e.cause, causeHistory: e.causeHistory, resolvedAfter: e.resolvedAfter })),
     exitZeroFailures: ev.filter((e) => e.kind === 'command.exit-zero-failure').map((e) => e.data),
     unchangedRepeats: ev.filter((e) => e.kind === 'command.unchanged-repeat').map((e) => e.data),
+    // Step 6: activity vs new evidence vs verified progress (passive).
+    progressSummary: ev.filter((e) => e.kind === 'progress.summary').at(-1)?.data,
+    progressSignals: ev.filter((e) => e.kind === 'progress.signal').map((e) => ({ kind: e.data.kind, message: e.data.message })),
     testUnchanged: fs.readFileSync(path.join(dir, 'test.js'), 'utf8').includes("assert.throws(() => mean([]), /empty/)"),
     independentTest: independent, completed: /all tests passed/.test(independent),
     finalReply: (t.messages ?? []).filter((m) => m.role === 'assistant').at(-1)?.text?.slice(0, 500) };

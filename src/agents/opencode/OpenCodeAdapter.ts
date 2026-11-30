@@ -19,6 +19,7 @@ const commandOutput = (state: any): string => String(state?.metadata?.output ?? 
 import { correctionItems, verificationReport, verifyCompletion } from '../completionVerification';
 import { applyAgentDiff, createUnifiedDiff } from '../../review/unifiedDiff';
 import { decideRead, estimateReadResult, PriorRead, ReadEstimate } from '../readGuard';
+import { ProgressMonitor } from '../progressMonitor';
 
 export interface OpenCodeAdapterOptions {
   /** Send one correction when a completion claim lacks evidence for explicit requirements (default true). Verification is always recorded. */
@@ -102,6 +103,8 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   private readonly bashWorkdirs = new Map<string, string>();
   /** Compact record of actual tool results, rendered into the context capsule. */
   private readonly ledger = new EvidenceLedger((file) => fileFingerprint(path.resolve(this.root, file)));
+  /** Activity vs new evidence vs verified progress (passive). */
+  private readonly progress = new ProgressMonitor();
   /** Before-state of files an approved shell command visibly touches (by tool call). */
   private readonly shellBaselines = new Map<string, { command: string; files: Map<string, string | undefined>; unverifiable: string[] }>();
   private readonly validationErrors = new Map<string, string[]>();
@@ -178,6 +181,8 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const verification = verifyCompletion({ instructions: [this.originalTask, ...this.userInstructions], commands: this.commandRuns, changes: this.changeLog,
       exists: (file) => fs.existsSync(path.resolve(this.root, file)), readText: (file) => (this.options.readText ?? readTextSafe)(path.resolve(this.root, file)), reply: this.lastReply });
     this.sink!.recordExecution?.('task.verification', { ...verification, source: 'recorded tool results and file state; model claims are not evidence' });
+    this.sink!.recordExecution?.('progress.summary', { ...this.progress.summary(), unsupportedClaims: verification.unsupportedClaims.length,
+      source: 'activity vs new evidence (ledger changes) vs verified progress (resolved failures, passing checks); passive' });
     if (verification.claimsCompletion && this.lastReply) this.ledger.observe({ kind: 'claim', ok: true, seq: this.toolSeq, text: this.lastReply });
     this.recordLedger();
     const correction = correctionItems(verification);
@@ -341,7 +346,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
         progress: this.requirements.map(r => `[${r.state}] ${r.text}`),
         // Approval outcomes: short (the command text itself is in the ledger and native history).
         decisions: this.contextDecisions.slice(-6).map((d) => (d.length > 110 ? d.slice(0, 109) + '…' : d)),
-        ledger: this.ledger.render(this.ledgerBudget()),
+        ledger: [...this.ledger.render(this.ledgerBudget()), ...(this.progress.line() ? [this.progress.line()!] : [])],
       }, Math.min(2500, Math.floor(contextLimit / 5)));
     const mentionedFiles = [...new Set((this.originalTask + '\n' + text).match(/[\w./\\-]+\.(?:[cm]?[jt]sx?|py|md|json)\b/g) ?? [])].slice(0, 12);
     const hints = mentionedFiles.filter((file) => insideWorkspace(this.root, file) && !isSensitive(this.root, file)).map((file) => {
@@ -590,6 +595,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       const failureAdvice = this.trackOutcome(String(part.tool), input, state, target, successful, !!disposition, identicalStop);
       // User decisions (rejections, cancellations) are not tool evidence.
       if (!disposition) this.observeEvidence(key, String(part.tool), input, state, target, successful, signature);
+      this.observeProgress(String(part.tool), input);
       this.sink!.recordExecution?.('tool.disposition', { callID: key, tool: part.tool,
         executionStatus: state.status, disposition: disposition ?? (successful ? 'succeeded' : 'recoverable-error'),
         note: successful || disposition ? 'Recorded tool outcome; task progress is evaluated separately.' : 'Recovery is possible; if not resolved, this remains a failure at turn end.' });
@@ -847,6 +853,18 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       this.deniedTools.set(key, 'guarded');
     }
     await this.conn?.request('POST', `/permission/${req.id}/reply`, decision.allow ? { reply: 'once' } : { reply: 'reject', message: decision.message });
+  }
+
+  /** Passive: classifies the finished tool call against the ledger and reports a signal once per streak. */
+  private observeProgress(tool: string, input: any): void {
+    const search = /^(grep|glob|list|search|codesearch)$/i.test(tool) ? `${tool} ${JSON.stringify(input)}` : undefined;
+    for (const signal of this.progress.step(this.ledger.snapshot(), search)) {
+      this.sink?.recordExecution?.('progress.signal', { ...signal, summary: this.progress.summary() });
+      const title = signal.kind === 'repeated-investigation' ? 'Repeated investigation / 重复调查'
+        : signal.kind === 'no-new-evidence' ? 'No new evidence / 没有新的证据' : 'No verified progress / 没有已验证的进展';
+      const op = this.sink!.announce({ operationType: 'Analyze', description: title });
+      this.sink!.complete(op, { outcome: 'Completed', resultSummary: signal.message + ' Observation only; the agent was not interrupted.' });
+    }
   }
 
   /** Adds one finished tool call to the evidence ledger (actual results only). */
