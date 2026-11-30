@@ -57,7 +57,7 @@ export function lengthStopCause(
 export interface ContextMessage { role: 'system' | 'user' | 'assistant'; content: string }
 
 /** Small extension-owned state supplement; never a replacement for native history. */
-export function contextCapsule(input: { original: string; current: string; instructions?: string[]; progress?: string[]; decisions?: string[]; evidence?: string[] }, maxTokens: number): string {
+export function contextCapsule(input: { original: string; current: string; instructions?: string[]; progress?: string[]; decisions?: string[]; evidence?: string[]; ledger?: string[] }, maxTokens: number): string {
   const sections = [
     ...(input.original === input.current ? [] : ['Original task (reference, retain across compaction):\n' + input.original]),
     // Follow-up messages typed by the user; native compaction may summarise them away.
@@ -65,6 +65,8 @@ export function contextCapsule(input: { original: string; current: string; instr
     ...(input.progress ?? []).map(x => 'Requirement: ' + x),
     ...(input.decisions ?? []).map(x => 'Approval outcome (not a user instruction): ' + x),
     ...(input.evidence ?? []).map(x => 'Execution evidence: ' + x),
+    // Evidence ledger lines are already labelled and budgeted by the ledger (one block, kept together).
+    ...((input.ledger ?? []).length ? [(input.ledger ?? []).join('\n')] : []),
   ];
   const kept: string[] = [];
   let omitted = 0;

@@ -22,6 +22,8 @@ import { Emitter } from '../util/emitter';
 import { describeCommand } from '../analysis/commandInfo';
 import { describeShellWrites, detectShellWrites, shellWriteBlockMessage } from '../analysis/shellWrites';
 import { classifyFailure, failureExcerpt, RetryTracker } from '../agents/toolFailures';
+import { EvidenceLedger, observationsFromOperations } from '../agents/evidenceLedger';
+import { fileFingerprint } from '../agents/toolMapping';
 import { verificationReport, verifyCompletion } from '../agents/completionVerification';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -130,6 +132,8 @@ export class AgentController {
     if (!task || !task.session || task.session.provider === 'local') return;
     const ops = this.recorder.getOperations(taskId);
     const root = task.workspaceRoot ?? this.options.workspaceRoot();
+    const reply = [...ops].reverse().find((o) => o.operationType === 'Analyze' && /^(Codex|Claude|Agent)\b|^Local agent:/.test(o.description) && o.resultSummary)?.resultSummary
+      ?? [...(task.messages ?? [])].reverse().find((m) => m.role === 'assistant')?.text;
     const v = verifyCompletion({
       instructions: [task.description, ...(task.messages ?? []).filter((m) => m.role === 'user').map((m) => m.text)],
       commands: ops.filter((o) => o.command && TERMINAL_STATUSES.has(o.status)).map((o) => ({ command: o.command!.command, exitCode: o.command!.exitCode, seq: o.sequenceNumber,
@@ -137,10 +141,15 @@ export class AgentController {
       changes: ops.filter((o) => o.operationType === 'Edit' && o.status === 'Completed' && o.filePath).map((o) => ({ file: o.filePath!, seq: o.sequenceNumber })),
       exists: (file) => !!root && fs.existsSync(path.resolve(root, file)),
       readText: (file) => { try { return root ? fs.readFileSync(path.resolve(root, file), 'utf8') : undefined; } catch { return undefined; } },
-      reply: [...ops].reverse().find((o) => o.operationType === 'Analyze' && /^(Codex|Claude|Agent)\b|^Local agent:/.test(o.description) && o.resultSummary)?.resultSummary
-        ?? [...(task.messages ?? [])].reverse().find((m) => m.role === 'assistant')?.text,
+      reply,
     });
     this.recorder.recordExecution(taskId, 'task.verification', { ...v, source: 'observed only; native execution unchanged' });
+    // Same evidence ledger as the local agent, from recorded operations; recorded only (native context untouched).
+    const ledger = new EvidenceLedger((file) => (root ? fileFingerprint(path.resolve(root, file)) : undefined));
+    for (const o of observationsFromOperations(ops)) ledger.observe(o);
+    if (v.claimsCompletion) ledger.observe({ kind: 'claim', ok: true, seq: ops.length ? Math.max(...ops.map((o) => o.sequenceNumber)) : 0, text: reply ?? '' });
+    const entries = ledger.snapshot();
+    if (entries.length) this.recorder.recordExecution(taskId, 'evidence.ledger', { entries: entries.slice(0, 80), total: entries.length, source: 'observed only; not injected (native context management unchanged)' });
     const gaps = verificationReport({ ...v, requirements: v.requirements.filter((r) => !(r.kind === 'command' && r.status === 'blocked')) });
     if (!gaps.length) return;
     const id = this.recorder.recordOperation(taskId, { source: 'controller', simulated: false, operationType: 'Analyze', description: 'Completion check: evidence gaps',

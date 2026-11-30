@@ -24,7 +24,7 @@ export interface ToolCall {
   readText?: (absolutePath: string) => string | undefined;
 }
 
-const TEST_COMMAND =
+export const TEST_COMMAND =
   /\b(pytest|py\.test|unittest|jest|vitest|mocha|(npm|pnpm|yarn)\s+(run\s+)?test|node\s+[\w./-]*test[\w./-]*\.m?[jt]s|go\s+test|cargo\s+test|dotnet\s+test|mvn\s+test|gradle\s+test|ctest)\b/i;
 
 /**

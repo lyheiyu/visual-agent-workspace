@@ -1,7 +1,8 @@
 import { PromptAttachment, attachmentText } from '../attachments';
 import { AdapterCapabilities, AgentTaskContext, OperationSink, StreamingAgentAdapter, StreamingRunResult } from '../../adapters/AgentAdapter';
 import { NormalizedEventApplier } from '../../adapters/normalizedEvents';
-import { destructiveReason, fileFingerprint, insideWorkspace, isSensitive, mapToolCall, readTextSafe, relPath, shellFileEffects, shellFileNote } from '../toolMapping';
+import { EvidenceLedger, commandFiles } from '../evidenceLedger';
+import { TEST_COMMAND, destructiveReason, fileFingerprint, insideWorkspace, isSensitive, mapToolCall, readTextSafe, relPath, shellFileEffects, shellFileNote } from '../toolMapping';
 import { OpenCodeConnection, OpenCodeConnector, OpenCodeLaunch } from './OpenCodeServer';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
@@ -89,6 +90,8 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   /** Raw edit arguments by tool call, to compare the agent's intended text with the runtime's actual match. */
   private readonly editInputs = new Map<string, Record<string, unknown>>();
   private readonly bashWorkdirs = new Map<string, string>();
+  /** Compact record of actual tool results, rendered into the context capsule. */
+  private readonly ledger = new EvidenceLedger((file) => fileFingerprint(path.resolve(this.root, file)));
   /** Before-state of files an approved shell command visibly touches (by tool call). */
   private readonly shellBaselines = new Map<string, { command: string; files: Map<string, string | undefined>; unverifiable: string[] }>();
   private readonly validationErrors = new Map<string, string[]>();
@@ -135,6 +138,8 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const verification = verifyCompletion({ instructions: [this.originalTask, ...this.userInstructions], commands: this.commandRuns, changes: this.changeLog,
       exists: (file) => fs.existsSync(path.resolve(this.root, file)), readText: (file) => (this.options.readText ?? readTextSafe)(path.resolve(this.root, file)), reply: this.lastReply });
     this.sink!.recordExecution?.('task.verification', { ...verification, source: 'recorded tool results and file state; model claims are not evidence' });
+    if (verification.claimsCompletion && this.lastReply) this.ledger.observe({ kind: 'claim', ok: true, seq: this.toolSeq, text: this.lastReply });
+    this.recordLedger();
     const correction = correctionItems(verification);
     if (correction.length && this.options.completionCorrection !== false && !this.correctionRequested && !this.userRejected && this.allowCorrection) {
       // The reply claims completion but explicit requirements lack evidence: one bounded correction.
@@ -288,8 +293,9 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       (contextLimit <= 16384 ? '\n当前上下文较小。每次搜索限定相关目录，每次读取优先不超过120行，每次编辑集中一个定义，保留简短待办。' : '') +
       contextCapsule({ original: this.originalTask, current: text, instructions: this.userInstructions.slice(-6),
         progress: this.requirements.map(r => `[${r.state}] ${r.text}`),
-        decisions: this.contextDecisions.slice(-6),
-        evidence: [...this.toolOutcomes.values()].slice(-8).map(e => `${e.tool}: ${e.status}${e.target ? ' ' + relPath(this.root, e.target) : ''}${e.status === 'error' && e.advice ? ' — ' + e.advice.slice(0, 240) : ''}`),
+        // Approval outcomes: short (the command text itself is in the ledger and native history).
+        decisions: this.contextDecisions.slice(-6).map((d) => (d.length > 110 ? d.slice(0, 109) + '…' : d)),
+        ledger: this.ledger.render(this.ledgerBudget()),
       }, Math.min(2500, Math.floor(contextLimit / 5)));
     const mentionedFiles = [...new Set((this.originalTask + '\n' + text).match(/[\w./\\-]+\.(?:[cm]?[jt]sx?|py|md|json)\b/g) ?? [])].slice(0, 12);
     const hints = mentionedFiles.filter((file) => insideWorkspace(this.root, file) && !isSensitive(this.root, file)).map((file) => {
@@ -498,6 +504,8 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       // Exact repeats keep the established rule below (stop after three, user decides); varied-argument loops get one correction.
       const identicalStop = state.status === 'error' && (this.failedAttempts.get(signature) ?? 0) + 1 >= 3;
       const failureAdvice = this.trackOutcome(String(part.tool), input, state, target, successful, !!disposition, identicalStop);
+      // User decisions (rejections, cancellations) are not tool evidence.
+      if (!disposition) this.observeEvidence(key, String(part.tool), input, state, target, successful, signature);
       this.sink!.recordExecution?.('tool.disposition', { callID: key, tool: part.tool,
         executionStatus: state.status, disposition: disposition ?? (successful ? 'succeeded' : 'recoverable-error'),
         note: successful || disposition ? 'Recorded tool outcome; task progress is evaluated separately.' : 'Recovery is possible; if not resolved, this remains a failure at turn end.' });
@@ -709,6 +717,39 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     return reply('reject', reason ?? (decision === 'cancelled' ? 'Task stopped.' : 'Rejected by the user.'));
   }
 
+  /** Adds one finished tool call to the evidence ledger (actual results only). */
+  private observeEvidence(key: string, tool: string, input: any, state: any, target: string | undefined, ok: boolean, signature: string): void {
+    const base = { ok, seq: this.toolSeq, operationId: this.applier?.operationId(key), tool, signature,
+      output: typeof state.metadata?.output === 'string' ? state.metadata.output : typeof state.output === 'string' ? state.output : undefined,
+      error: typeof state.error === 'string' ? state.error : undefined };
+    const file = target ? relPath(this.root, target) : undefined;
+    if (/^(bash|shell|powershell)$/i.test(tool) && typeof input.command === 'string') {
+      this.ledger.observe({ ...base, kind: 'command', command: input.command, exitCode: typeof state.metadata?.exit === 'number' ? state.metadata.exit : undefined,
+        files: commandFiles(input.command).filter((f) => insideWorkspace(this.root, f)), validation: TEST_COMMAND.test(input.command), output: ok ? base.output : undefined, error: ok ? undefined : base.error ?? base.output });
+    } else if (/^(read|view)$/i.test(tool) && file) {
+      const offset = typeof input.offset === 'number' ? input.offset : undefined;
+      const limit = typeof input.limit === 'number' ? input.limit : undefined;
+      this.ledger.observe({ ...base, kind: 'read', file, range: offset || limit ? `${offset ?? 1}-${limit ? (offset ?? 1) + limit - 1 : ''}` : undefined, output: undefined });
+    } else if (/^(edit|write|multiedit|patch|json_edit)$/i.test(tool) && file) {
+      this.ledger.observe({ ...base, kind: 'edit', file, output: undefined });
+    } else if (!ok) {
+      this.ledger.observe({ ...base, kind: 'read', file, output: undefined }); // other tools: only failures are evidence
+    }
+  }
+
+  /** Ledger snapshot in the execution record (history, including stale and resolved entries). */
+  private recordLedger(): void {
+    const entries = this.ledger.snapshot();
+    if (!entries.length) return;
+    const lines = this.ledger.render(this.ledgerBudget());
+    this.sink?.recordExecution?.('evidence.ledger', { entries: entries.slice(0, 80), total: entries.length, capsuleLines: lines.length, capsuleTokensEstimate: estimateTokens(lines.join('\n')),
+      source: 'recorded tool results; model claims kept separately as unverified' });
+  }
+
+  private ledgerBudget(): number {
+    return Math.max(120, Math.min(500, Math.floor(this.options.launch.contextLimit / 50)));
+  }
+
   /** Content fingerprints of the files a shell command names (undefined = absent). Read-only. */
   private shellSnapshot(command: string, workdir?: string) {
     const { effects, unverifiable } = shellFileEffects(command);
@@ -737,6 +778,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       this.changedFiles.add(rel);
       this.changeLog.push({ file: rel, seq });
       this.retry.touch(abs, true);
+      this.ledger.observe({ kind: 'edit', ok: true, seq, tool: 'shell', file: rel, operationId: this.applier?.operationId(key) });
     }
     if (!changed.length && !baseline.unverifiable.length) return;
     const sink = this.sink!;
