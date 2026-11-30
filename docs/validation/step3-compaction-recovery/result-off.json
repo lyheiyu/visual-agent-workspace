@@ -1,0 +1,112 @@
+{
+  "mode": "off",
+  "model": "qwen3.8:27b",
+  "outcome": "turn-finished",
+  "elapsedMin": 9.7,
+  "compactions": 1,
+  "recovery": [
+    {
+      "phase": "compacted",
+      "busy": true,
+      "runningTools": 0,
+      "pendingApprovals": 0
+    }
+  ],
+  "injectedPromptTokens": [
+    1141,
+    1647
+  ],
+  "reads": [
+    {
+      "file": "src/regionA.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/tables/north.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/tables/coastal.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/legacy/inland.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/legacy/islands.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/tables/valley.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/legacy/plateau.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/tables/delta.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/legacy/frontier.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/tables/valley.js",
+      "afterCompaction": true
+    },
+    {
+      "file": "math.js",
+      "afterCompaction": true
+    },
+    {
+      "file": "test.js",
+      "afterCompaction": true
+    }
+  ],
+  "readsByFile": {
+    "src/regionA.js": 1,
+    "src/tables/north.js": 1,
+    "src/tables/coastal.js": 1,
+    "src/legacy/inland.js": 1,
+    "src/legacy/islands.js": 1,
+    "src/tables/valley.js": 2,
+    "src/legacy/plateau.js": 1,
+    "src/tables/delta.js": 1,
+    "src/legacy/frontier.js": 1,
+    "math.js": 1,
+    "test.js": 1
+  },
+  "rereadsAfterCompaction": 3,
+  "tokens": {
+    "input": 292369,
+    "output": 4521,
+    "replies": 16,
+    "summaries": 1
+  },
+  "unused": 16,
+  "commands": [
+    {
+      "cmd": "node test.js",
+      "exit": 0,
+      "status": "Completed"
+    }
+  ],
+  "edits": [
+    {
+      "file": "math.js",
+      "status": "Completed"
+    },
+    {
+      "file": "test.js",
+      "status": "Completed"
+    }
+  ],
+  "totalQuota": 29755,
+  "expected": 29755,
+  "independentTest": "all tests passed",
+  "completed": true,
+  "finalReply": "`node test.js` ran and output `all tests passed`. All done.\n\n**Quota values and sum:**\n| Region | File | Quota |\n|--------|------|-------|\n| A | `src/regionA.js` | 4127 |\n| B | `src/tables/north.js` | 2389 |\n| C | `src/tables/coastal.js` | 5604 |\n| D | `src/legacy/inland.js` | 1876 |\n| E | `src/legacy/islands.js` | 3311 |\n| F | `src/tables/valley.js` | 2750 |\n| G | `src/legacy/plateau.js` | 4433 |\n| H | `src/tables/delta.js` | 1298 |\n| I | `src/legacy/frontier.js` | 3967 |\n| **Total** | | **29755** |"
+}

@@ -36,6 +36,8 @@ export class FakeOpenCode implements OpenCodeConnection {
     }
     if (route.endsWith('/prompt_async')) {
       const script = this.turns[this.turn++];
+      // Real OpenCode marks the session busy when a prompt starts its loop.
+      setTimeout(() => this.emit({ type: 'session.status', properties: { sessionID: this.sessionId, status: { type: 'busy' } } }), 0);
       setTimeout(() => void (script ?? (async (s: FakeOpenCode) => s.idle()))(this), 0);
       return undefined as T;
     }
@@ -88,6 +90,10 @@ export class FakeOpenCode implements OpenCodeConnection {
       this.permissionWaiters.set(id, resolve);
       this.emit({ type: 'permission.asked', properties: { id, sessionID: this.sessionId, permission, patterns, metadata, always: [], tool: { messageID: 'msg_a1', callID } } });
     });
+  }
+  /** Native compaction finished; OpenCode then continues with a synthetic user message that has no system text. */
+  compacted(): void {
+    this.emit({ type: 'session.compacted', properties: { sessionID: this.sessionId } });
   }
   idle(): void {
     this.emit({ type: 'session.idle', properties: { sessionID: this.sessionId } });

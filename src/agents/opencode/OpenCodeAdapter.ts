@@ -29,6 +29,11 @@ export interface OpenCodeAdapterOptions {
   readText?: (p: string) => string | undefined;
   workflow?: LocalWorkflow;
   diagnostics?: (absolutePath: string) => string[];
+  /**
+   * EXPERIMENTAL, off by default: re-send task state after mid-turn native compaction. A real qwen3.8:27b run
+   * showed no clear benefit over OpenCode's native summary (docs/validation/step3-compaction-recovery.md).
+   */
+  compactionRecovery?: boolean;
 }
 
 /**
@@ -105,9 +110,22 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   private exportChangeRequested = false;
   private readonly diagnosticBaselines = new Map<string, string[]>();
   private readonly scriptBaselines = new Map<string, string>();
+  /**
+   * Mid-turn compaction recovery. OpenCode's synthetic "continue" message after compaction carries no system
+   * text, so the capsule and workflow are lost. Recovery re-prompts the same session (native summary kept)
+   * once nothing is in flight: no running tool, no pending approval.
+   */
+  private readonly runningTools = new Set<string>();
+  private readonly pendingPermissions = new Set<string>();
+  private compactionRecovery: 'none' | 'due' | 'aborting' | 'prompted' = 'none';
+  /** OpenCode's compaction summaries: native context, not the agent's reply to the user. */
+  private readonly summaryMessages = new Set<string>();
+  private readonly textMessages = new Map<string, string>();
+  private compactionRecoveries = 0;
+  private lastInstruction = '';
 
   private finishLocalTurn(): void {
-    if (!this.busy || this.stoppingForLimit || this.correctionPending || this.cancelling) return;
+    if (!this.busy || this.stoppingForLimit || this.correctionPending || this.cancelling || this.compactionRecovery !== 'none') return;
     this.flushTexts();
     for (const [file, before] of this.scriptBaselines) {
       const baseline = this.diagnosticBaselines.get(file) ?? [];
@@ -287,11 +305,17 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
 
   // ------------------------------------------------------------ internals
 
-  private async prompt(text: string, attachments: PromptAttachment[] = []): Promise<void> {
+  private async prompt(text: string, attachments: PromptAttachment[] = [], recovery = false): Promise<void> {
     const { contextLimit, outputLimit } = this.options.launch;
+    if (!recovery) {
+      this.lastInstruction = text;
+      this.compactionRecoveries = 0;
+    }
     const system = localWorkflowPrompt(this.options.launch.profile, this.options.workflow, this.root) +
       (contextLimit <= 16384 ? '\n当前上下文较小。每次搜索限定相关目录，每次读取优先不超过120行，每次编辑集中一个定义，保留简短待办。' : '') +
-      contextCapsule({ original: this.originalTask, current: text, instructions: this.userInstructions.slice(-6),
+      contextCapsule({ original: this.originalTask, current: text,
+        // After compaction the native user messages are only summarized: restate the instruction being worked on.
+        instructions: recovery ? [...this.userInstructions.slice(-5).filter((x) => x !== this.lastInstruction), this.lastInstruction] : this.userInstructions.slice(-6),
         progress: this.requirements.map(r => `[${r.state}] ${r.text}`),
         // Approval outcomes: short (the command text itself is in the ledger and native history).
         decisions: this.contextDecisions.slice(-6).map((d) => (d.length > 110 ? d.slice(0, 109) + '…' : d)),
@@ -304,6 +328,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     });
     const content = attachmentText(text, attachments) + (hints.length ? '\n\nWorkspace path facts:\n' + hints.join('\n') : '');
     const budget = requestBudget(contextLimit, outputLimit);
+    if (recovery) this.sink?.recordExecution?.('context.compaction.recovery', { phase: 'prompt', systemTokensEstimate: estimateTokens(system), promptTokensEstimate: estimateTokens(content), recoveries: this.compactionRecoveries });
     this.sink?.recordExecution?.('context.budget', { ...budget, source: 'configured ceiling; native tool schemas/history are managed by OpenCode', injectedTokensEstimate: estimateTokens(content) + estimateTokens(system), estimation: 'approximate, not a tokenizer measurement' });
     if (estimateTokens(content) + estimateTokens(system) + outputLimit + budget.safety > contextLimit) {
       throw new Error('This message and its attachments exceed the local model context budget. Split the input or refer to workspace files by path.');
@@ -352,6 +377,10 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
         if (info.role === 'user') {
           this.userMessages.add(info.id);
         } else if (info.role === 'assistant') {
+          if (info.summary === true && !this.summaryMessages.has(info.id)) {
+            this.summaryMessages.add(info.id);
+            for (const [partId, messageId] of this.textMessages) if (messageId === info.id) this.texts.delete(partId);
+          }
           if (!this.assistantMessages.has(info.id)) this.correctionPending = false;
           this.assistantMessages.add(info.id);
           // Provider-reported tokens of a finished reply, once per message (diagnostics only).
@@ -410,12 +439,16 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
           this.finish?.({ outcome: 'failed', message });
         });
         return;
+      case 'session.compacted':
+        if (eventSession === this.sessionId) this.onCompacted();
+        return;
       case 'session.idle':
         this.finishLocalTurn();
         return;
       case 'session.status':
         if (p.status?.type === 'busy') {
           this.busy = true;
+          if (this.compactionRecovery === 'prompted') this.compactionRecovery = 'none';
         } else if (p.status?.type === 'idle' && this.busy && !this.stoppingForLimit) {
           this.finishLocalTurn();
         } else if (p.status?.type === 'retry') {
@@ -459,8 +492,9 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       this.sink?.setProgress?.(progress.phase, progress.characters);
     }
     if (part.type === 'text') {
-      if (!this.userMessages.has(part.messageID) && typeof part.text === 'string') {
+      if (!this.userMessages.has(part.messageID) && !this.summaryMessages.has(part.messageID) && typeof part.text === 'string') {
         this.texts.set(part.id, part.text);
+        this.textMessages.set(part.id, part.messageID);
       }
       return;
     }
@@ -473,6 +507,10 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const input = state.input ?? {};
     if (part.tool === 'edit' && typeof input.oldString === 'string' && !this.editInputs.has(key)) this.editInputs.set(key, input);
     if (/^(bash|shell)$/i.test(String(part.tool)) && typeof input.workdir === 'string') this.bashWorkdirs.set(key, input.workdir);
+    if (state.status === 'pending' || state.status === 'running') this.runningTools.add(key);
+    else this.runningTools.delete(key);
+    // After this part's evidence is recorded (same synchronous handler), resume a deferred recovery.
+    if (this.compactionRecovery === 'due') queueMicrotask(() => this.maybeRecoverFromCompaction());
     if ((state.status === 'completed' || state.status === 'error') && this.shellBaselines.has(key)) this.recordShellChanges(key);
     if ((state.status === 'completed' || state.status === 'error') && !this.finishedToolCalls.has(key)) {
       this.finishedToolCalls.add(key);
@@ -635,7 +673,9 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       // leniently). Its permission request carries the real result: make it reviewable before approval.
       sink.attachChanges?.(opId, mapToolCall({ tool: 'edit', input: { filePath: md.filepath }, workspaceRoot: this.root, externalId: key, unifiedDiff: exactDiff }));
     }
+    this.pendingPermissions.add(req.id);
     const reply = async (r: 'once' | 'reject', message?: string) => {
+      this.pendingPermissions.delete(req.id);
       if (r === 'reject' && !this.deniedTools.has(key)) this.deniedTools.set(key, this.stopAfterRejection ? 'expected-rejection' : 'blocked');
       sink.recordExecution?.('permission.reply.requested', { sessionID: this.sessionId, permissionID: req.id, reply: r, message });
       try {
@@ -818,6 +858,47 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       meaningfulRetry: verdict.meaningfulRetry, loop: verdict.loop, advice, source: 'deterministic classification of the actual tool result' });
     if (verdict.loop && !identicalStop) this.interruptLoop(tool, rel, failure.category, verdict.attempt, advice);
     return `${failure.category}: ${advice}`;
+  }
+
+  private onCompacted(): void {
+    this.sink?.recordExecution?.('context.compaction.recovery', { phase: 'compacted', busy: this.busy, runningTools: this.runningTools.size, pendingApprovals: this.pendingPermissions.size });
+    if (!this.busy || this.stoppingForLimit || this.cancelling || this.compactionRecovery !== 'none' || this.options.compactionRecovery !== true) return;
+    if (this.compactionRecoveries >= 3) {
+      // Bounded: repeated compaction in one turn means the task state itself no longer fits; leave it native.
+      this.sink?.recordExecution?.('context.compaction.recovery', { phase: 'skipped', reason: 'recovery limit (3 per instruction) reached' });
+      return;
+    }
+    this.compactionRecovery = 'due';
+    this.maybeRecoverFromCompaction();
+  }
+
+  /** Runs only when nothing is in flight, so no tool call is cut off or re-issued and no approval is dropped. */
+  private maybeRecoverFromCompaction(): void {
+    if (this.compactionRecovery !== 'due') return;
+    if (this.stoppingForLimit || this.cancelling || !this.busy) {
+      this.compactionRecovery = 'none';
+      return;
+    }
+    if (this.runningTools.size || this.pendingPermissions.size) {
+      this.sink?.recordExecution?.('context.compaction.recovery', { phase: 'deferred', runningTools: this.runningTools.size, pendingApprovals: this.pendingPermissions.size });
+      return;
+    }
+    this.compactionRecoveries++;
+    // 'aborting': native busy/idle events of the synthetic continuation (and its abort) must neither end the turn
+    // nor count as the recovery prompt starting. Only a busy event after the abort returned clears the state.
+    this.compactionRecovery = 'aborting';
+    this.flushTexts();
+    const op = this.sink!.announce({ operationType: 'Analyze', description: 'Context compacted mid-turn: task state re-sent / 上下文已压缩：已重新提供任务状态' });
+    this.sink!.complete(op, { outcome: 'Completed', resultSummary: 'OpenCode summarized the conversation. The same session continues with the recorded task state and evidence ledger; completed actions are not repeated by the workspace.' });
+    void this.abortTurn()
+      .then(() => { this.compactionRecovery = 'prompted'; })
+      .then(() => this.prompt('The conversation was compacted. Continue the current task from where it stopped. ' +
+        'The recorded task state and evidence ledger in the system context are actual results: do not re-read files or re-run commands listed there unless they are marked STALE or you need lines not shown. ' +
+        'All edits and commands still require approval.', [], true))
+      .catch((error) => {
+        this.compactionRecovery = 'none';
+        this.finish?.({ outcome: 'failed', message: `Compaction recovery failed: ${String(error)}` });
+      });
   }
 
   /** Same kind of failure on the same target with no state change in between: stop it, correct once, then stop. */
