@@ -1,4 +1,5 @@
 import { estimateTokens } from '../analysis/estimateTokens';
+import { diagnoseCommand, failureDespiteExitZero } from './toolFailures';
 
 /**
  * Evidence ledger: a compact, deterministic record of what tools actually showed during a task, kept beside the
@@ -41,6 +42,13 @@ export interface Evidence {
   staleReason?: string;
   /** For failures: a later different action succeeded on the same target (not a verified resolution). */
   laterSuccess?: string;
+  /** For command failures: diagnosed cause (e.g. "assertion at test.js:5"), and earlier causes of the same command. */
+  cause?: string;
+  causeHistory?: string[];
+  /** Normalized command of a command failure (to recognise an unchanged repeat). */
+  commandKey?: string;
+  /** For resolved failures: files edited between the failure and the verifying re-run (empty: no change in between). */
+  resolvedAfter?: string[];
 }
 
 export interface Observation {
@@ -98,14 +106,25 @@ export class EvidenceLedger {
     if (!o.ok) {
       const what = o.command ? `\`${clip(oneLine(o.command), 80)}\`` : `${o.tool ?? o.kind}${o.file ? ' ' + o.file : ''}`;
       const key = `failure:${o.signature ?? (o.command ? 'cmd:' + normalizeCommand(o.command) : `${o.tool}:${o.file}`)}`;
+      const d = o.command ? diagnoseCommand(`${o.error ?? ''}\n${o.output ?? ''}`) : undefined;
+      const cause = d ? `${d.cause}${d.location ? ' at ' + d.location : ''}` : undefined;
+      const old = this.entries.get(key);
+      // The same command failing for a different reason: the earlier error was fixed, the command still fails.
+      const history = old?.cause && old.cause !== cause && old.status === 'unresolved' ? [...(old.causeHistory ?? []), old.cause].slice(-3) : old?.status === 'unresolved' ? old.causeHistory : undefined;
       this.put({ key, kind: 'failure', status: 'unresolved', operationIds: [], seq: o.seq, count: 1, file: o.file, signature: o.signature,
-        summary: `${what}${o.exitCode !== undefined ? ` exit ${o.exitCode}` : ''}`, detail: outputExcerpt(o.error) ?? outputExcerpt(o.output) }, o);
+        commandKey: o.command ? normalizeCommand(o.command) : undefined, cause, causeHistory: history,
+        summary: `${what}${o.exitCode !== undefined ? ` exit ${o.exitCode}` : ''}${cause ? ` [${cause}]` : ''}`,
+        detail: d?.detail ?? outputExcerpt(o.error) ?? outputExcerpt(o.output) }, o);
       return;
     }
     // A success resolves earlier failures of exactly the same action; anything else stays unresolved.
     for (const e of this.entries.values()) {
       if (e.kind !== 'failure' || e.status !== 'unresolved') continue;
-      if (o.signature && e.signature === o.signature) { e.status = 'resolved'; e.resolvedBy = o.operationId ?? `#${o.seq}`; }
+      if (o.signature && e.signature === o.signature) {
+        e.status = 'resolved';
+        e.resolvedBy = o.operationId ?? `#${o.seq}`;
+        e.resolvedAfter = [...this.entries.values()].filter((x) => x.kind === 'edit' && x.seq > e.seq && x.seq < o.seq).map((x) => x.file!).slice(0, 4);
+      }
       else if (e.file && o.file && e.file === o.file && o.kind === 'edit') e.laterSuccess = o.operationId ?? `#${o.seq}`;
     }
     if (o.kind === 'read' && o.file) {
@@ -144,6 +163,22 @@ export class EvidenceLedger {
     }
   }
 
+  /**
+   * The unresolved failure of this exact command when nothing it could depend on changed since: no recorded edit
+   * after it and the files it names unchanged. Rerunning it would most likely fail the same way.
+   */
+  unchangedFailure(command: string): Evidence | undefined {
+    const key = normalizeCommand(command);
+    const failure = [...this.entries.values()].find((e) => e.kind === 'failure' && e.status === 'unresolved' && e.commandKey === key);
+    if (!failure) return undefined;
+    const editedSince = [...this.entries.values()].some((e) => e.kind === 'edit' && e.seq > failure.seq);
+    const inputsChanged = commandFiles(command).some((f) => {
+      const read = this.entries.get(`read:${f}:all`);
+      return read?.version !== undefined && read.version !== this.fingerprint(f);
+    });
+    return editedSince || inputsChanged ? undefined : failure;
+  }
+
   /** All entries, newest first (history: stale and resolved entries are kept). */
   snapshot(): Evidence[] {
     return [...this.entries.values()].sort((a, b) => b.seq - a.seq);
@@ -160,8 +195,11 @@ export class EvidenceLedger {
     const of = (kind: EvidenceKind, status: EvidenceStatus) => all.filter((e) => e.kind === kind && e.status === status);
     const ref = (e: Evidence) => `[op ${e.operationIds.map(shortOp).slice(-2).join(',')}${e.count > 1 ? ` ×${e.count}` : ''}]`;
     const candidates: string[] = [
-      ...of('failure', 'unresolved').slice(0, 3).map((e) => `UNRESOLVED ${e.summary}${e.detail ? ': ' + e.detail : ''}${e.laterSuccess ? ` (a later different edit of this file succeeded [op ${shortOp(e.laterSuccess)}]; not verified as the fix)` : ''} ${ref(e)}`),
-      ...of('failure', 'resolved').slice(0, 2).map((e) => `RESOLVED ${e.summary} — the identical action later succeeded [op ${shortOp(e.resolvedBy)}] ${ref(e)}`),
+      ...of('failure', 'unresolved').slice(0, 3).map((e) => `UNRESOLVED ${e.summary}${e.detail ? ': ' + e.detail : ''}` +
+        `${e.causeHistory?.length ? ` (earlier cause ${e.causeHistory.join(' → ')} no longer occurs; the command still fails)` : ''}` +
+        `${e.laterSuccess ? ` (a later different edit of this file succeeded [op ${shortOp(e.laterSuccess)}]; not verified as the fix)` : ''} ${ref(e)}`),
+      ...of('failure', 'resolved').slice(0, 2).map((e) => `RESOLVED ${e.summary} — the identical action later succeeded [op ${shortOp(e.resolvedBy)}]` +
+        `${e.resolvedAfter === undefined ? '' : e.resolvedAfter.length ? ` after edits to ${e.resolvedAfter.join(', ')}` : ' with no recorded change in between (may be intermittent)'} ${ref(e)}`),
       ...of('command', 'observed').filter((e) => e.validation).slice(0, 2).map((e) => `CHECK ${e.summary}${e.detail ? ': ' + e.detail : ''} ${ref(e)}`),
       ...of('command', 'observed').filter((e) => !e.validation).slice(0, 3).map((e) => `RESULT ${e.summary}${e.detail ? ': ' + e.detail : ''} ${ref(e)}`),
       ...(() => { const edits = of('edit', 'observed').slice(0, 6); return edits.length ? [`EDITED (current): ${edits.map((e) => `${e.summary} ${ref(e)}`).join('; ')}`] : []; })(),
@@ -217,7 +255,7 @@ export function observationsFromOperations(ops: Array<{ operationId: string; seq
   const out: Observation[] = [];
   for (const op of [...ops].sort((a, b) => a.sequenceNumber - b.sequenceNumber)) {
     if (!['Completed', 'Failed'].includes(op.status)) continue;
-    const ok = op.status === 'Completed' && (op.command?.exitCode === undefined || op.command.exitCode === 0);
+    const ok = op.status === 'Completed' && (op.command?.exitCode === undefined || op.command.exitCode === 0) && !(op.command && failureDespiteExitZero(op.command.stdout));
     const base = { ok, seq: op.sequenceNumber, operationId: op.operationId };
     if (op.command) {
       out.push({ ...base, kind: 'command', command: op.command.command, exitCode: op.command.exitCode, output: op.command.stdout, error: ok ? undefined : op.command.stdout ?? op.resultSummary,

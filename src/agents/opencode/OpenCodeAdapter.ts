@@ -12,7 +12,10 @@ import { scriptChangeRisks, localDependencyIssues } from '../../analysis/codingV
 import { validateJsonCandidate } from '../../analysis/jsonEditing';
 import { expectsStopAfterRejection, nativeRequirements, TaskProgress } from '../taskProgress';
 import { contextCapsule, contextOccupancy, lengthStopCause, requestBudget } from '../contextManagement';
-import { classifyFailure, currentExcerpt, editStateCheck, failureExcerpt, RetryTracker, textOccurs } from '../toolFailures';
+import { classifyFailure, currentExcerpt, editStateCheck, failureDespiteExitZero, failureExcerpt, RetryTracker, textOccurs } from '../toolFailures';
+
+/** Actual output text of a finished shell tool call. */
+const commandOutput = (state: any): string => String(state?.metadata?.output ?? state?.output ?? '');
 import { correctionItems, verificationReport, verifyCompletion } from '../completionVerification';
 import { applyAgentDiff, createUnifiedDiff } from '../../review/unifiedDiff';
 import { decideRead, estimateReadResult, PriorRead, ReadEstimate } from '../readGuard';
@@ -559,7 +562,11 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       const file = input.filePath ?? input.file_path;
       this.currentToolSignatures.add(signature);
       const target = typeof file === 'string' ? path.resolve(this.root, file) : undefined;
-      const successful = state.status === 'completed' && !(typeof state.metadata?.exit === 'number' && state.metadata.exit !== 0);
+      // Exit 0 is not success when the output itself shows a failure (pipelines, non-terminating shell errors).
+      const exitZeroFailure = /^(bash|shell|powershell)$/i.test(part.tool) && state.status === 'completed' && !(typeof state.metadata?.exit === 'number' && state.metadata.exit !== 0)
+        ? failureDespiteExitZero(commandOutput(state)) : undefined;
+      if (exitZeroFailure) this.sink!.recordExecution?.('command.exit-zero-failure', { callID: key, cause: exitZeroFailure.cause, location: exitZeroFailure.location, detail: exitZeroFailure.detail });
+      const successful = state.status === 'completed' && !(typeof state.metadata?.exit === 'number' && state.metadata.exit !== 0) && !exitZeroFailure;
       if (successful && target && /^(edit|write|multiedit|patch)$/i.test(part.tool)) {
         for (const [oldKey, outcome] of this.toolOutcomes) {
           if (outcome.status === 'error' && outcome.target === target && /^(edit|write|multiedit|patch)$/i.test(outcome.tool)) this.toolOutcomes.delete(oldKey);
@@ -625,7 +632,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     }
     if (state.status === 'completed') {
       if (/^(bash|shell)$/i.test(part.tool) && typeof input.command === 'string' && /\b(test|pytest|jest|vitest)\b/i.test(input.command) && typeof state.metadata?.exit === 'number') {
-        if (state.metadata.exit === 0) {
+        if (state.metadata.exit === 0 && !failureDespiteExitZero(commandOutput(state))) {
           this.failedTests.delete(input.command.trim());
           this.sawPassingTest = true;
         }
@@ -749,6 +756,12 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const destructive = req.permission === 'bash' ? destructiveReason(command) : undefined;
     const warn = destructive ? `⚠ potentially destructive command (${destructive})` : undefined;
     const shellNotes = req.permission === 'bash' ? shellFileNote(command) : [];
+    // An identical rerun with nothing changed since its failure: inform the reviewer (the decision stays theirs).
+    const repeat = req.permission === 'bash' && command ? this.ledger.unchangedFailure(command) : undefined;
+    if (repeat) {
+      shellNotes.push(`⚠ This exact command already failed${repeat.cause ? ` (${repeat.cause})` : ''}${repeat.count > 1 ? ` ${repeat.count} times` : ''} and no files changed since; it will most likely fail the same way.`);
+      sink.recordExecution?.('command.unchanged-repeat', { command: command.slice(0, 300), cause: repeat.cause, failures: repeat.count, failedOps: repeat.operationIds });
+    }
     const file = String(md.filepath ?? (req.patterns ?? [])[0] ?? '');
     const before = editBefore;
     const after = editAfter?.text;
@@ -849,6 +862,9 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
       const offset = typeof input.offset === 'number' ? input.offset : undefined;
       const limit = typeof input.limit === 'number' ? input.limit : undefined;
       this.ledger.observe({ ...base, kind: 'read', file, range: offset || limit ? `${offset ?? 1}-${limit ? (offset ?? 1) + limit - 1 : ''}` : undefined, output: undefined });
+    } else if (tool === 'json_edit' && file && input.action !== undefined && !['apply', 'edit'].includes(String(input.action))) {
+      // json_edit's inspection actions (e.g. "read") do not change the file.
+      this.ledger.observe({ ...base, kind: 'read', file, range: String(input.action), output: undefined });
     } else if (/^(edit|write|multiedit|patch|json_edit)$/i.test(tool) && file) {
       this.ledger.observe({ ...base, kind: 'edit', file, output: undefined });
     } else if (!ok) {

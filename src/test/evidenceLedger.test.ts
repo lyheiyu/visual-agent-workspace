@@ -58,7 +58,8 @@ test('recorded session: the findings later lost to compaction are preserved, fai
   // Different later commands succeeded, but none re-ran a failed command: no failure is counted as resolved.
   assert.equal(ledger.snapshot().filter((e) => e.status === 'resolved').length, 0);
   assert.ok(ledger.snapshot().filter((e) => e.status === 'unresolved').length >= 7);
-  assert.match(lines, /UNRESOLVED `node _analyze\.js` exit 1: ReferenceError: require is not defined in ES module scope/);
+  // Cause diagnosed from the real output, with its location.
+  assert.match(lines, /UNRESOLVED `node _analyze\.js` exit 1 \[undefined-name at _analyze\.js:1\]: require is not defined in ES module scope/);
   assert.match(lines, /READ \(unchanged since read; re-read only if needed\): data\/world_story\.json/);
   assert.ok(estimateTokens(lines) <= 500);
 });
@@ -147,7 +148,7 @@ test('deduplication, bounded operation ids, and priority under a small budget', 
   l.observe({ kind: 'command', ok: false, seq: 99, operationId: 'op-f', command: 'node broken.js', exitCode: 1, error: 'TypeError: x is undefined' });
   const lines = l.render(120);
   assert.ok(estimateTokens(lines.join('\n')) <= 120);
-  assert.match(lines[1], /^UNRESOLVED `node broken\.js` exit 1: TypeError: x is undefined/, 'unresolved failures first');
+  assert.match(lines[1], /^UNRESOLVED `node broken\.js` exit 1 \[type\]: x is undefined/, 'unresolved failures first');
 });
 
 test('excerpts prefer error lines and drop runtime noise; command file detection', () => {

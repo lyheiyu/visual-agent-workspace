@@ -31,7 +31,7 @@ function locate(root: unknown, pointer: string): { parent: Record<string, unknow
 /** Apply deterministic JSON pointer or object-id edits without string replacement. */
 export function applyJsonEdits(before: string, edits: JsonEdit[], indent = 2): JsonEditResult {
   let root: any;
-  try { root = JSON.parse(before); } catch (error) { return { errors: [`Invalid JSON before editing: ${String(error)}`], changed: 0 }; }
+  try { root = JSON.parse(before); } catch (error) { return { errors: [`Invalid JSON before editing: ${String(error)}. Field edits need valid JSON; repair the syntax with a focused text edit first.`], changed: 0 }; }
   const errors: string[] = [];
   let changed = 0;
   for (const edit of edits) {
@@ -59,8 +59,19 @@ export function applyJsonEdits(before: string, edits: JsonEdit[], indent = 2): J
 export function validateJsonCandidate(file: string, before: string, after: string): string[] {
   if (path.extname(file).toLowerCase() !== '.json') return [];
   let oldValue: any; let nextValue: any;
-  try { oldValue = JSON.parse(before); } catch { return ['Original JSON is invalid; inspect it before editing.']; }
-  try { nextValue = JSON.parse(after); } catch (error) { return [`New JSON is invalid: ${String(error)}`]; }
+  let originalError: unknown;
+  try { oldValue = JSON.parse(before); } catch (error) { originalError = error; }
+  try { nextValue = JSON.parse(after); } catch (error) {
+    return [originalError ? `Original JSON is invalid and the edit does not make it valid: ${String(error)}` : `New JSON is invalid: ${String(error)}`];
+  }
+  if (originalError) {
+    // A repair: no structural comparison is possible, so compare property names in the text instead.
+    const names = (text: string) => (text.match(/"(?:[^"\\]|\\.)*"\s*:/g) ?? []).length;
+    const lost = names(before) - names(after);
+    return lost > 0
+      ? [`JSON repair lost ${lost} propert${lost === 1 ? 'y' : 'ies'} compared with the invalid original; deletions require an explicit request.`]
+      : [`Repairs invalid JSON (original: ${String(originalError).slice(0, 120)}); the result parses. Check that no content changed beyond the repair.`];
+  }
   const issues: string[] = [];
   if (oldValue && nextValue && typeof oldValue === 'object' && typeof nextValue === 'object' && !Array.isArray(oldValue) && !Array.isArray(nextValue)) {
     for (const key of Object.keys(oldValue)) if (!(key in nextValue)) issues.push(`Top-level JSON property removed unexpectedly: ${key}`);

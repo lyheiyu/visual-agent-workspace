@@ -47,10 +47,83 @@ export function classifyFailure(text: string, exitCode?: number): ClassifiedFail
     const m = re.exec(text);
     if (m) return { category, retry, advice: advice(m) };
   }
-  if ((exitCode !== undefined && exitCode !== 0) || /\bexit(?:ed)?(?: with)? code [1-9]/i.test(text)) {
-    return { category: 'command-failed', retry: 'after-state-change', advice: 'The command failed. Fix the cause shown in its output, then run it once more.' };
+  if ((exitCode !== undefined && exitCode !== 0) || /\bexit(?:ed)?(?: with)? code [1-9]/i.test(text) || failureDespiteExitZero(text)) {
+    const d = diagnoseCommand(text);
+    return { category: 'command-failed', retry: 'after-state-change', advice: d?.advice ?? 'The command failed. Fix the cause shown in its output, then run it once more.' };
   }
   return { category: 'unknown', retry: 'after-fix', advice: 'Read the error above and change the approach before retrying.' };
+}
+
+export type CommandCause = 'syntax' | 'missing-module' | 'assertion' | 'undefined-name' | 'type' | 'invalid-json' | 'timeout' | 'tests-failed' | 'shell-error';
+
+export interface CommandDiagnosis {
+  cause: CommandCause;
+  /** First project location named by the output (file:line), when present. */
+  location?: string;
+  /** Short identifying detail (module name, expected/actual line, error message). */
+  detail?: string;
+  advice: string;
+}
+
+const CAUSES: Array<[RegExp, CommandCause, (m: RegExpExecArray, where: string) => { detail?: string; advice: string }]> = [
+  // Before syntax: Node reports JSON parse failures as "SyntaxError: ... in JSON at position N".
+  [/[^\n]*\bin JSON at position \d+[^\n]*|Unexpected token[^\n]*JSON[^\n]*|JSONDecodeError[^\n]*|Unexpected end of JSON input/, 'invalid-json', (m, where) => ({ detail: m[0].replace(/^\s*SyntaxError:\s*/, '').trim(),
+    advice: `JSON could not be parsed${where}. Validate the JSON data (brackets, commas, quotes) before using it.` })],
+  [/(SyntaxError|ParserError|IndentationError|TabError)\b:?\s*([^\n]*)/, 'syntax', (m, where) => ({ detail: m[2].trim() || m[1],
+    advice: `Syntax error${where}. Re-read those lines and fix the syntax before running anything else; the program did not start, so its logic was not tested.` })],
+  [/Cannot find module '([^']+)'|No module named '([^']+)'|ERR_MODULE_NOT_FOUND[^\n]*?'([^']+)'/, 'missing-module', (m, where) => ({ detail: m[1] ?? m[2] ?? m[3],
+    advice: `Module "${m[1] ?? m[2] ?? m[3]}" cannot be resolved${where}. Check the import path and the file's actual location or exports; do not install packages unless the task requires it.` })],
+  [/AssertionError[^\n]*|\bassert(?:ion)? failed[^\n]*|^\s*(?:Expected|expected)[^\n]*\n[^\n]*(?:Received|Actual|actual)[^\n]*/m, 'assertion', (m, where) => ({ detail: m[0].trim(),
+    advice: `A check failed${where}: the code ran but produced a different result. Compare expected and actual values and fix the implementation; do not weaken the test.` })],
+  [/(ReferenceError|NameError)\b:?\s*([^\n]*)|([\w.$]+) is not defined/, 'undefined-name', (m, where) => ({ detail: (m[2] ?? m[0]).trim(),
+    advice: `A name is not defined${where}. Check spelling, imports/exports and declaration order.` })],
+  [/(TypeError|AttributeError)\b:?\s*([^\n]*)/, 'type', (m, where) => ({ detail: m[2].trim() || m[1],
+    advice: `A value has the wrong type or lacks the member used${where}. Check what the called function actually returns or exports.` })],
+  [/timed? ?out[^\n]*|ETIMEDOUT|timeout of \d+ms exceeded/i, 'timeout', (m) => ({ detail: m[0].trim(),
+    advice: 'The command timed out. Look for an infinite loop or a wait on input/network; do not simply rerun it.' })],
+  [/^[\s=]*(?:Tests?:[^\n]*\b[1-9]\d* failed|[1-9]\d* (?:failing|failed)\b[^\n]*|FAIL\s+\S+)/m, 'tests-failed', (m, where) => ({ detail: m[0].trim(),
+    advice: `Tests reported failures${where}. Read the first failing test's message and fix that cause first.` })],
+  [/FullyQualifiedErrorId\s*:[^\n]*|CategoryInfo\s*:[^\n]*/, 'shell-error', (m) => ({ detail: m[0].trim(),
+    advice: 'The shell reported an error record. Read the error message above it; check the cmdlet name, parameters and paths.' })],
+];
+
+/** First project location in an output (skips runtime internals and dependencies). */
+export function outputLocation(output: string): string | undefined {
+  for (const m of output.matchAll(/File "([^"]+)", line (\d+)|((?:[A-Za-z]:)?[\w./\\ -]*?[\w-]+\.(?:[cm]?[jt]sx?|py|ps1|json|rb|go|rs|java|cs)):(\d+)/g)) {
+    const file = (m[1] ?? m[3]).trim();
+    if (/node_modules|node:internal|^internal[\\/]|site-packages|<frozen/.test(file)) continue;
+    return `${path.basename(file)}:${m[2] ?? m[4]}`;
+  }
+  return undefined;
+}
+
+/** Deterministic cause of a failed command from its actual output; undefined when no specific cause is visible. */
+export function diagnoseCommand(output: string | undefined): CommandDiagnosis | undefined {
+  if (!output) return undefined;
+  const location = outputLocation(output);
+  for (const [re, cause, describe] of CAUSES) {
+    const m = re.exec(output);
+    if (m) {
+      const d = describe(m, location ? ` at ${location}` : '');
+      return { cause, location, detail: d.detail ? (d.detail.length > 140 ? d.detail.slice(0, 139) + '…' : d.detail) : undefined, advice: d.advice };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * A command that exited 0 but whose output shows it failed: an uncaught exception with its stack, a test summary
+ * with failures, or a shell error record. Typical with pipelines (`node test.js | tail`) and non-terminating
+ * PowerShell errors. Strict markers only: an exit code of 0 is otherwise trusted.
+ */
+export function failureDespiteExitZero(output: string | undefined): CommandDiagnosis | undefined {
+  if (!output) return undefined;
+  const uncaught = /^\s*(?:Uncaught\s+)?\w*(?:Error|Exception)\b[^\n]*$/m.test(output) && /^\s+at \S[^\n]*:\d+(?::\d+)?\)?\s*$|^\s*File "[^"]+", line \d+/m.test(output);
+  const traceback = /^Traceback \(most recent call last\):/m.test(output);
+  const testsFailed = /^[\s=]*(?:Tests?:[^\n]*\b[1-9]\d* failed|[1-9]\d* (?:failing|failed)\b)/m.test(output);
+  const shellRecord = /FullyQualifiedErrorId\s*:/.test(output);
+  if (!uncaught && !traceback && !testsFailed && !shellRecord) return undefined;
+  return diagnoseCommand(output) ?? { cause: testsFailed ? 'tests-failed' : 'shell-error', location: outputLocation(output), advice: 'The output reports a failure even though the exit code was 0.' };
 }
 
 /** A few informative lines from command output: error lines first, otherwise the tail. */
