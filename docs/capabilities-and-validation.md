@@ -1,6 +1,7 @@
 # Capabilities, validation and known limitations
 
-State at the end of the context, reliability and verification development phase (2026-11-26).
+State at the end of the context, reliability and verification development phase (2026-11-26), with the
+product improvements of 2026-11-30 (evidence ledger, read guard, error recovery, progress monitor).
 "Implemented" means the code exists; "tested" means unit/integration tests cover it; "validated" means real
 model runs exercised it. Real runs used local Ollama models in disposable git repositories.
 
@@ -18,6 +19,12 @@ model runs exercised it. Real runs used local Ollama models in disposable git re
 | Reviewable runtime diffs | Edits announced before OpenCode's permission request get the runtime's real diff attached before approval | local | tested, validated |
 | Completion verification | Requirements from the user's words (requested commands, new files, change targets, prohibitions) checked against recorded changes and command results: `verified`, `unverified`, `incomplete`, `blocked`; stale test results; unsupported completion claims | all (local: optional correction; others: observed only) | tested, validated |
 | Completion correction | One correction when the reply claims completion but explicit requirements lack evidence. Setting `visualAgent.local.completionCorrection` (default on). Verification is always recorded | local | tested, validated |
+| Evidence ledger | Compact record of actual tool results (unresolved/resolved failures, checks, results, edits, reads, stale entries, model claims) in the state capsule | local (others: recorded only) | tested, validated |
+| Read guard | Reads ask and are answered automatically: declined when the result would overflow the window, or as an unchanged repeat still in context (once) | local | tested, validated ([step 4](validation/step4-read-guard.md)) |
+| Command diagnosis | Cause and location of failed commands; exit 0 with a failure in the output is a failure; resolution names the edits in between; note on unchanged repeats | all (approval note: local) | tested, validated ([step 5](validation/step5-error-recovery.md)) |
+| JSON repair | Edits that make an invalid JSON file valid are allowed and labelled; content loss stays blocked | local | tested, validated |
+| Progress monitor | Activity vs new evidence vs verified progress; passive notices for stalls and repeated investigation | local (others: recorded only) | tested, validated ([step 6](validation/step6-progress.md)) |
+| Compaction recovery | Re-send task state after mid-turn native compaction. **Experimental, off by default**: no clear benefit in real runs | local | tested ([step 3](validation/step3-compaction-recovery.md)) |
 
 Not changed: Codex and Claude Code planning, compaction, tool execution and recovery remain native; approvals and
 security restrictions are unchanged; no upstream runtime is modified; no extra model calls except the bounded

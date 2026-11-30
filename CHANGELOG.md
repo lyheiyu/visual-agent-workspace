@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Local agent reliability (deterministic, no extra model requests): reads are checked before they run (declined when they would overflow the context window, or as an unchanged repeat still in context); failed commands get a cause and location; exit code 0 with a failure in the output is not success; failures are resolved only by an identical passing rerun, linked to the edits in between; invalid JSON files can be repaired (labelled, content loss still blocked); passive notices for stalls, missing verified progress and repeated investigation.
+- Correct length-stop cause (context window vs output limit vs unknown); fewer destructive-command false positives; shell file moves/copies/deletions are recorded.
+- Real before/after edit previews from OpenCode diffs; edits whose runtime match differs from the intended text are rejected before approval.
+- Experimental, off by default: re-sending task state after mid-turn OpenCode compaction.
 - Reliability: review baselines persist across reloads; agent writes and write-target commands that would undo manual edits are blocked before they run; Codex receives decline reasons/feedback via turn/steer (delivery recorded); "Generating; review available when complete" state; write labels marked as heuristic; Codex created/deleted files show real diffs and line counts.
 - Explain This File (Explorer, editor title, editor menu): purpose, execution flow, dependencies (with importing project files), modification impact; function explanations describe their role in the project.
 - Command rows show purpose, status, duration and a WRITES FILES label; full command/output collapsed with copy; on-demand Explain command (not executed).
