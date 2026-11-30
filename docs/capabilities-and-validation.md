@@ -40,6 +40,13 @@ Real Codex validation is pending: the usage quota was exhausted (confirmed from 
 
 ## Known limitations
 
+- **Known reliability issue — OpenCode connection instability (open, not fixed).** In 2 of about 37 local runs
+  during evaluation (2026-11-27), the OpenCode event stream was terminated (`ECONNRESET` / "terminated") right
+  after a prompt was sent, with free RAM above 6 GB. The Local Agent then reports "OpenCode event stream failed:
+  terminated" and the turn fails; no work is lost or misreported, but the turn must be retried by the user. The
+  cause is unknown: OpenCode's log had no entries for the affected sessions. No fix is planned until the issue is
+  reproduced in real use with enough diagnostics to identify the cause.
+
 - Small samples with an 8B model: differences of one or two tasks are within run-to-run variance.
 - Requirement extraction relies on English wording patterns; tasks phrased otherwise may yield no checkable
   requirements (reported as unverified, never as verified).
