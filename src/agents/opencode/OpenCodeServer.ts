@@ -92,7 +92,9 @@ export function buildOpenCodeConfig(l: Pick<OpenCodeLaunch, 'ollamaBaseUrl' | 'm
     model: `ollama/${l.model}`,
     small_model: `ollama/${l.model}`,
     permission: {
-      read: { '*': 'allow', ...sensitive },
+      // "ask" lets the adapter check each read before it runs (size vs. context window, redundant re-reads).
+      // The adapter answers automatically; the user is never asked for reads. Secrets stay denied natively.
+      read: { '*': 'ask', ...sensitive },
       list: 'allow',
       glob: 'allow',
       grep: 'allow',

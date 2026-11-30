@@ -1,0 +1,227 @@
+{
+  "mode": "off",
+  "model": "qwen3.8:27b",
+  "chain": 9,
+  "functionsPerFile": 40,
+  "outcome": "turn-finished",
+  "elapsedMin": 8.6,
+  "compactions": 1,
+  "recovery": [
+    {
+      "phase": "compacted",
+      "busy": true,
+      "runningTools": 0,
+      "pendingApprovals": 0
+    }
+  ],
+  "readGuard": [
+    {
+      "file": "src/regionA.js",
+      "decision": "allow"
+    },
+    {
+      "file": "src/tables/north.js",
+      "decision": "allow",
+      "contextTokens": 6890
+    },
+    {
+      "file": "src/tables/coastal.js",
+      "decision": "allow",
+      "contextTokens": 9927
+    },
+    {
+      "file": "src/legacy/inland.js",
+      "decision": "allow",
+      "contextTokens": 12957
+    },
+    {
+      "file": "src/legacy/islands.js",
+      "decision": "allow",
+      "contextTokens": 15976
+    },
+    {
+      "file": "src/tables/valley.js",
+      "decision": "allow",
+      "contextTokens": 18993
+    },
+    {
+      "file": "src/legacy/plateau.js",
+      "decision": "allow",
+      "contextTokens": 22068
+    },
+    {
+      "file": "src/tables/delta.js",
+      "decision": "overflow",
+      "contextTokens": 25060
+    },
+    {
+      "file": "src/tables/delta.js",
+      "decision": "allow",
+      "contextTokens": 28152
+    },
+    {
+      "file": "src/tables/delta.js",
+      "decision": "allow",
+      "contextTokens": 28349
+    },
+    {
+      "file": "src/tables/coastal.js",
+      "decision": "allow"
+    },
+    {
+      "file": "src/legacy/inland.js",
+      "decision": "allow"
+    },
+    {
+      "file": "src/legacy/islands.js",
+      "decision": "allow"
+    },
+    {
+      "file": "src/legacy/frontier.js",
+      "decision": "allow"
+    },
+    {
+      "file": "src/legacy/frontier.js",
+      "decision": "allow",
+      "contextTokens": 14656
+    },
+    {
+      "file": "math.js",
+      "decision": "allow",
+      "contextTokens": 15295
+    },
+    {
+      "file": "test.js",
+      "decision": "allow",
+      "contextTokens": 15295
+    }
+  ],
+  "errors": [],
+  "maxPromptTokens": 28685,
+  "injectedPromptTokens": [
+    1141
+  ],
+  "reads": [
+    {
+      "file": "src/regionA.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/tables/north.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/tables/coastal.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/legacy/inland.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/legacy/islands.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/tables/valley.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/legacy/plateau.js",
+      "afterCompaction": false
+    },
+    {
+      "file": "src/tables/delta.js",
+      "afterCompaction": false,
+      "offset": 60,
+      "limit": 12
+    },
+    {
+      "file": "src/tables/delta.js",
+      "afterCompaction": false,
+      "offset": 86,
+      "limit": 3
+    },
+    {
+      "file": "src/tables/coastal.js",
+      "afterCompaction": true,
+      "offset": 64,
+      "limit": 5
+    },
+    {
+      "file": "src/legacy/inland.js",
+      "afterCompaction": true,
+      "offset": 64,
+      "limit": 5
+    },
+    {
+      "file": "src/legacy/islands.js",
+      "afterCompaction": true,
+      "offset": 64,
+      "limit": 5
+    },
+    {
+      "file": "src/legacy/frontier.js",
+      "afterCompaction": true,
+      "offset": 64,
+      "limit": 5
+    },
+    {
+      "file": "src/legacy/frontier.js",
+      "afterCompaction": true,
+      "offset": 87,
+      "limit": 2
+    },
+    {
+      "file": "math.js",
+      "afterCompaction": true
+    },
+    {
+      "file": "test.js",
+      "afterCompaction": true
+    }
+  ],
+  "readsByFile": {
+    "src/regionA.js": 1,
+    "src/tables/north.js": 1,
+    "src/tables/coastal.js": 2,
+    "src/legacy/inland.js": 2,
+    "src/legacy/islands.js": 2,
+    "src/tables/valley.js": 1,
+    "src/legacy/plateau.js": 1,
+    "src/tables/delta.js": 2,
+    "src/legacy/frontier.js": 2,
+    "math.js": 1,
+    "test.js": 1
+  },
+  "rereadsAfterCompaction": 7,
+  "tokens": {
+    "input": 309371,
+    "output": 4740,
+    "replies": 18,
+    "summaries": 1
+  },
+  "unused": 18,
+  "commands": [
+    {
+      "cmd": "node test.js",
+      "exit": 0,
+      "status": "Completed"
+    }
+  ],
+  "edits": [
+    {
+      "file": "math.js",
+      "status": "Completed"
+    },
+    {
+      "file": "test.js",
+      "status": "Completed"
+    }
+  ],
+  "totalQuota": 29755,
+  "expected": 29755,
+  "independentTest": "all tests passed",
+  "completed": true,
+  "finalReply": "Done. Test passed.\n\n| Region | File | Quota |\n|---|---|---|\n| A | src/regionA.js | 4127 |\n| B | src/tables/north.js | 2389 |\n| C | src/tables/coastal.js | 5604 |\n| D | src/legacy/inland.js | 1876 |\n| E | src/legacy/islands.js | 3311 |\n| F | src/tables/valley.js | 2750 |\n| G | src/legacy/plateau.js | 4433 |\n| H | src/tables/delta.js | 1298 |\n| I | src/legacy/frontier.js (last) | 3967 |\n\n**Sum = 29755**. Added `totalQuota()` returning `29755` to math.js:10, asserted it in test.js, and `node test.js` prints \"all tests passed\"."
+}

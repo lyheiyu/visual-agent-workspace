@@ -85,10 +85,10 @@ export class FakeOpenCode implements OpenCodeConnection {
     this.emit({ type: 'message.part.updated', properties: { sessionID: this.sessionId, time: Date.now(), part: { id, sessionID: this.sessionId, messageID, type: 'text', text } } });
   }
   /** Emit permission.asked and wait for the client's reply. */
-  permission(id: string, permission: string, callID: string, metadata: any, patterns: string[] = []): Promise<string> {
+  permission(id: string, permission: string, callID: string, metadata: any, patterns: string[] = [], messageID = 'msg_a1'): Promise<string> {
     return new Promise((resolve) => {
       this.permissionWaiters.set(id, resolve);
-      this.emit({ type: 'permission.asked', properties: { id, sessionID: this.sessionId, permission, patterns, metadata, always: [], tool: { messageID: 'msg_a1', callID } } });
+      this.emit({ type: 'permission.asked', properties: { id, sessionID: this.sessionId, permission, patterns, metadata, always: [], tool: { messageID, callID } } });
     });
   }
   /** Native compaction finished; OpenCode then continues with a synthetic user message that has no system text. */

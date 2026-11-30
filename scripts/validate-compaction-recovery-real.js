@@ -11,18 +11,21 @@ const { OpenCodeAdapter } = require(path.join(root, 'out/agents/opencode/OpenCod
 const { locateOpenCode, startOpenCodeServer } = require(path.join(root, 'out/agents/opencode/OpenCodeServer'));
 const model = 'qwen3.8:27b', endpoint = 'http://127.0.0.1:11434';
 // A chain: each file names the next one, so reads are sequential and context grows across steps.
-const QUOTAS = { A: 4127, B: 2389, C: 5604, D: 1876, E: 3311, F: 2750, G: 4433, H: 1298, I: 3967 };
+// VAW_CHAIN files of VAW_FUNCTIONS functions each (defaults 9 x 40, ~3K tokens per file; 5 x 180 is ~13K per file,
+// which overflowed a 32K window inside one step before the read guard).
+const CHAIN = Number(process.env.VAW_CHAIN || 9), FUNCS = Number(process.env.VAW_FUNCTIONS || 40);
+const QUOTAS = Object.fromEntries(Object.entries({ A: 4127, B: 2389, C: 5604, D: 1876, E: 3311, F: 2750, G: 4433, H: 1298, I: 3967 }).slice(0, CHAIN));
 const NAMES = { A: 'regionA', B: 'tables/north', C: 'tables/coastal', D: 'legacy/inland', E: 'legacy/islands', F: 'tables/valley', G: 'legacy/plateau', H: 'tables/delta', I: 'legacy/frontier' };
 const SUM = Object.values(QUOTAS).reduce((a, b) => a + b, 0);
 
 function region(x, quota, next) {
   const lines = [`// Region ${x} adjustment tables (generated). Each step keeps the legacy rounding rules.`, ''];
-  for (let i = 1; i <= 40; i++) {
+  for (let i = 1; i <= FUNCS; i++) {
     lines.push(`/** Computes adjustment step ${i} for region ${x}; preserves two-decimal legacy rounding. */`);
     lines.push(`function region${x}Step${i}(value) { const scaled = value * ${(1 + i / 100).toFixed(2)}; return Math.round(scaled * 100) / 100; }`);
-    if (i === 31) lines.push('', `const REGION_${x}_QUOTA = ${quota};`, '');
+    if (i === Math.round(FUNCS * 0.78)) lines.push('', `const REGION_${x}_QUOTA = ${quota};`, '');
   }
-  lines.push('', `module.exports = { REGION_${x}_QUOTA, ${Array.from({ length: 40 }, (_, i) => `region${x}Step${i + 1}`).join(', ')} };`,
+  lines.push('', `module.exports = { REGION_${x}_QUOTA, ${Array.from({ length: FUNCS }, (_, i) => `region${x}Step${i + 1}`).join(', ')} };`,
     next ? `// NEXT REGION FILE: src/${next}.js (it also defines a quota constant).` : '// This is the last region file in the chain.', '');
   return lines.join('\n');
 }
@@ -91,7 +94,10 @@ function region(x, quota, next) {
   let testRun; try { testRun = execFileSync(process.execPath, ['test.js'], { cwd: dir, encoding: 'utf8' }).trim(); } catch (e) { testRun = 'FAIL: ' + String(e.stderr || e.message).slice(0, 300); }
   let total; try { total = require(path.join(dir, 'math.js')).totalQuota?.(); } catch (e) { total = 'error: ' + e.message; }
   const ops = recorder.getOperations(taskId);
-  const result = { mode, model, outcome, elapsedMin: +elapsedMin.toFixed(1), compactions: compactAt.length, recovery, injectedPromptTokens: prompts,
+  const readGuard = ev.filter((e) => e.kind === 'read.guard').map((e) => ({ file: e.data.file, decision: e.data.decision, contextTokens: e.data.contextTokens }));
+  const errors = ev.filter((e) => e.kind === 'session.error' || e.data?.status?.type === 'retry').map((e) => e.data?.error?.data?.message ?? e.data?.status?.message);
+  const maxPrompt = Math.max(0, ...[...perMsg.values()].filter((i) => !i.summary).map((i) => (i.tokens.input ?? 0) + (i.tokens.cache?.read ?? 0)));
+  const result = { mode, model, chain: CHAIN, functionsPerFile: FUNCS, outcome, elapsedMin: +elapsedMin.toFixed(1), compactions: compactAt.length, recovery, readGuard, errors, maxPromptTokens: maxPrompt, injectedPromptTokens: prompts,
     reads, readsByFile: reads.reduce((a, r) => ((a[r.file] = (a[r.file] ?? 0) + 1), a), {}), rereadsAfterCompaction: reads.filter((r) => r.afterCompaction).length,
     tokens, unused: usage.replies, commands: ops.filter((o) => o.command).map((o) => ({ cmd: o.command.command, exit: o.command.exitCode, status: o.status })),
     edits: ops.filter((o) => o.operationType === 'Edit').map((o) => ({ file: o.filePath, status: o.status })),

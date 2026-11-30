@@ -15,6 +15,7 @@ import { contextCapsule, contextOccupancy, lengthStopCause, requestBudget } from
 import { classifyFailure, currentExcerpt, editStateCheck, failureExcerpt, RetryTracker, textOccurs } from '../toolFailures';
 import { correctionItems, verificationReport, verifyCompletion } from '../completionVerification';
 import { applyAgentDiff, createUnifiedDiff } from '../../review/unifiedDiff';
+import { decideRead, estimateReadResult, PriorRead, ReadEstimate } from '../readGuard';
 
 export interface OpenCodeAdapterOptions {
   /** Send one correction when a completion claim lacks evidence for explicit requirements (default true). Verification is always recorded. */
@@ -86,7 +87,8 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   private readonly failedAttempts = new Map<string, number>();
   private originalTask = '';
   private stopAfterRejection = false;
-  private readonly deniedTools = new Map<string, 'expected-rejection' | 'blocked' | 'cancelled'>();
+  /** 'guarded': declined by the read guard with guidance; neither a failure nor a block of the task. */
+  private readonly deniedTools = new Map<string, 'expected-rejection' | 'blocked' | 'cancelled' | 'guarded'>();
   private requirements: TaskProgress['requirements'] = [];
   private readonly currentToolSignatures = new Set<string>();
   private readonly contextDecisions: string[] = [];
@@ -121,6 +123,23 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
   /** OpenCode's compaction summaries: native context, not the agent's reply to the user. */
   private readonly summaryMessages = new Set<string>();
   private readonly textMessages = new Map<string, string>();
+  /** Read guard state (see readGuard.ts): provider-reported context size and reads in the current step. */
+  private lastContextTokens: number | undefined;
+  /**
+   * Estimated read results not yet in reported usage, by requesting assistant message. A message's usage is
+   * reported when its step ends, after its own tool calls ran: their results appear only in the next request.
+   */
+  private readonly pendingReads = new Map<string, number>();
+  private get pendingReadTokens(): number {
+    let sum = 0;
+    for (const tokens of this.pendingReads.values()) sum += tokens;
+    return sum;
+  }
+  private compactionEpoch = 0;
+  private readonly readInputs = new Map<string, Record<string, unknown>>();
+  private readonly readEstimates = new Map<string, { file: string; estimate: ReadEstimate; fingerprint: string | undefined }>();
+  private readonly priorReads = new Map<string, PriorRead[]>();
+  private readonly redundantRejected = new Set<string>();
   private compactionRecoveries = 0;
   private lastInstruction = '';
 
@@ -394,6 +413,13 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
             const occupancy = contextOccupancy(this.options.launch.contextLimit,
               (info.tokens.input ?? 0) + (info.tokens.cache?.read ?? 0) + (info.tokens.cache?.write ?? 0) + (info.tokens.output ?? 0));
             if (occupancy) sink.recordExecution?.('context.occupancy', { owner: 'local', ...occupancy, management: 'native auto-compaction (OpenCode)' });
+            // A summary request's usage covers the pre-compaction history, not the context after it.
+            if (!this.summaryMessages.has(info.id)) {
+              const used = (info.tokens.input ?? 0) + (info.tokens.cache?.read ?? 0) + (info.tokens.cache?.write ?? 0) + (info.tokens.output ?? 0);
+              this.lastContextTokens = used > 0 ? used : this.lastContextTokens;
+              // This request's prompt included results of reads requested by earlier messages, not its own.
+              for (const messageId of [...this.pendingReads.keys()]) if (messageId !== info.id) this.pendingReads.delete(messageId);
+            }
           }
           if (info.finish === 'length' && !this.limitedMessages.has(info.id) && (!info.time?.created || info.time.created >= this.turnStartedAt)) {
             this.limitedMessages.add(info.id);
@@ -440,7 +466,12 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
         });
         return;
       case 'session.compacted':
-        if (eventSession === this.sessionId) this.onCompacted();
+        if (eventSession !== this.sessionId) return;
+        // Earlier read results are now only summarized; the context size is unknown until the next reply.
+        this.compactionEpoch++;
+        this.lastContextTokens = undefined;
+        this.pendingReads.clear();
+        this.onCompacted();
         return;
       case 'session.idle':
         this.finishLocalTurn();
@@ -506,6 +537,14 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     const state = part.state ?? {};
     const input = state.input ?? {};
     if (part.tool === 'edit' && typeof input.oldString === 'string' && !this.editInputs.has(key)) this.editInputs.set(key, input);
+    if (part.tool === 'read' && input && typeof input === 'object') this.readInputs.set(key, input);
+    if (part.tool === 'read' && state.status === 'completed' && this.readEstimates.has(key)) {
+      const r = this.readEstimates.get(key)!;
+      this.readEstimates.delete(key);
+      const list = this.priorReads.get(r.file) ?? [];
+      list.push({ startLine: r.estimate.startLine, endLine: r.estimate.endLine, fingerprint: r.fingerprint, epoch: this.compactionEpoch });
+      this.priorReads.set(r.file, list.slice(-8));
+    }
     if (/^(bash|shell)$/i.test(String(part.tool)) && typeof input.workdir === 'string') this.bashWorkdirs.set(key, input.workdir);
     if (state.status === 'pending' || state.status === 'running') this.runningTools.add(key);
     else this.runningTools.delete(key);
@@ -649,6 +688,7 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     }
     const sink = this.sink!;
     const key: string = req.tool?.callID ?? `perm:${req.id}`;
+    if (req.permission === 'read') return this.onReadPermission(req, key);
     let opId = this.applier!.operationId(key);
     const md = req.metadata ?? {};
     // OpenCode's permission diff is display-trimmed (common indentation removed from every line), so it is not
@@ -755,6 +795,45 @@ export class OpenCodeAdapter implements StreamingAgentAdapter {
     this.contextDecisions.push(`${decision}: ${reason ?? 'No reason supplied'}`);
     this.deniedTools.set(key, decision === 'cancelled' ? 'cancelled' : this.stopAfterRejection ? 'expected-rejection' : 'blocked');
     return reply('reject', reason ?? (decision === 'cancelled' ? 'Task stopped.' : 'Rejected by the user.'));
+  }
+
+  /**
+   * Reads are answered automatically (never shown to the user): allowed unless the result would overflow the
+   * context window or repeats an unchanged read still in context. Secrets are denied natively before this.
+   */
+  private async onReadPermission(req: any, key: string): Promise<void> {
+    const input = this.readInputs.get(key) ?? {};
+    const rel = String(input.filePath ?? (req.patterns ?? [])[0] ?? '');
+    const absolute = path.resolve(this.root, rel);
+    const file = relPath(this.root, absolute);
+    let text: string | undefined;
+    try {
+      text = fs.statSync(absolute).isFile() ? (this.options.readText ?? readTextSafe)(absolute) : undefined;
+    } catch {
+      text = undefined; // missing file: let the tool report it
+    }
+    let decision: ReturnType<typeof decideRead> = { allow: true };
+    if (text !== undefined) {
+      const estimate = estimateReadResult(text, typeof input.offset === 'number' ? input.offset : undefined, typeof input.limit === 'number' ? input.limit : undefined);
+      const fingerprint = fileFingerprint(absolute);
+      const signature = `${file}:${estimate.startLine}-${estimate.endLine}:${fingerprint}:${this.compactionEpoch}`;
+      const { contextLimit, outputLimit } = this.options.launch;
+      decision = decideRead({ file, estimate, fingerprint, contextTokens: this.lastContextTokens, pendingTokens: this.pendingReadTokens, contextLimit, outputLimit,
+        prior: this.priorReads.get(file) ?? [], epoch: this.compactionEpoch, redundantRejectedBefore: this.redundantRejected.has(signature) });
+      if (decision.allow) {
+        const messageId = String(req.tool?.messageID ?? 'unknown');
+        this.pendingReads.set(messageId, (this.pendingReads.get(messageId) ?? 0) + estimate.tokens);
+        this.readEstimates.set(key, { file, estimate, fingerprint });
+      } else if (decision.kind === 'redundant') this.redundantRejected.add(signature);
+    }
+    this.sink?.recordExecution?.('read.guard', { file, decision: decision.allow ? 'allow' : decision.kind, reason: decision.allow ? undefined : decision.reason,
+      contextTokens: this.lastContextTokens, pendingReadTokens: this.pendingReadTokens });
+    if (!decision.allow) {
+      const opId = this.applier!.operationId(key);
+      if (opId) this.sink!.autoDecide(opId, 'rejected', decision.reason);
+      this.deniedTools.set(key, 'guarded');
+    }
+    await this.conn?.request('POST', `/permission/${req.id}/reply`, decision.allow ? { reply: 'once' } : { reply: 'reject', message: decision.message });
   }
 
   /** Adds one finished tool call to the evidence ledger (actual results only). */
